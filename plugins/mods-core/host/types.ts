@@ -11,6 +11,38 @@ export interface ModsPaths {
   repoRoot: string
 }
 
+export interface ModsConfig {
+  roles: Record<
+    string,
+    {
+      models?: string[]
+      preferPatterns: string[]
+      preferEffort: string
+      fallback: string[]
+    }
+  >
+  orchestrator: {
+    executorHints: string[]
+  }
+  cacheAlarm: {
+    bustTokens: number
+  }
+  catalog: {
+    cacheHours: number
+  }
+  helper: {
+    agentName: string
+    timeoutMs: number
+  }
+  prices: Array<{
+    pattern: string
+    name: string
+    input: number
+    output: number
+    cacheRead: number
+  }>
+}
+
 export interface ModStore {
   get<T = unknown>(key: string): Promise<T | undefined>
   set(key: string, value: unknown): Promise<void>
@@ -38,14 +70,14 @@ export interface CurrentEffortInfo {
   executorEffort: EffortLevel | ''
 }
 
-export interface TranscriptSnapshot {
+export interface TranscriptSummary {
   userInputs: Array<{ stepIndex: number; text: string }>
   modelSteps: ModelStep[]
-  lastUserStep(): { stepIndex: number; text: string } | null
-  lastAssistantText(maxChars?: number): string
-  lastModelStep(): ModelStep | null
-  previousModelStep(): ModelStep | null
-  detectCurrentEffort(modelName?: string): CurrentEffortInfo
+  lastUser: { stepIndex: number; text: string } | null
+  lastAssistant: string
+  lastModel: ModelStep | null
+  previousModel: ModelStep | null
+  currentEffort: CurrentEffortInfo
 }
 
 export interface ModsUsage {
@@ -66,6 +98,7 @@ export interface SpendRow {
 }
 
 export interface EffortSwitchRequest {
+  mod?: string
   mode: 'standalone' | 'orchestrator'
   standaloneLevel?: EffortLevel
   planner?: EffortLevel
@@ -76,9 +109,8 @@ export interface EffortSwitchRequest {
   interactive?: boolean
   currentLabel: string
   conversationId: string
-  bypassFile: string
   bypassHash: string
-  autoStoreFile?: string
+  autoPatch?: Record<string, unknown>
 }
 
 export interface ScreenStatus {
@@ -92,6 +124,12 @@ export interface ScreenStatus {
 export interface ModelsCatalog {
   fetchedAt: number
   families: Record<string, EffortLevel[]>
+}
+
+export interface CacheAlarmCheckResult {
+  bust: boolean
+  wrote: number
+  read: number
 }
 
 export interface HookEvent {
@@ -120,6 +158,7 @@ export interface HookResult {
 
 export interface ModsContext {
   paths: ModsPaths
+  config(): Promise<ModsConfig>
   switches(): Promise<Record<string, unknown>>
   readSwitches(): Promise<Record<string, unknown>>
   writeSwitches(set: Record<string, unknown>): Promise<void>
@@ -130,8 +169,12 @@ export interface ModsContext {
   chatState(modName: string, conversationId: string): ModStore
   spent(input: { mod: string; model: string; usage: ModsUsage }): Promise<void>
   spend(): Promise<{ today: SpendRow[]; week: SpendRow[] }>
-  parseTranscript(filePath?: string): Promise<TranscriptSnapshot>
+  parseTranscript(filePath?: string, modelName?: string): Promise<TranscriptSummary>
   modelsCatalog(opts?: { refresh?: boolean; backgroundRefresh?: boolean }): Promise<ModelsCatalog>
+  clampEffort(level: string, modelId?: string): Promise<EffortLevel | ''>
+  cacheAlarm: {
+    check(input: { watched: boolean; inputTokens?: number; cacheReadTokens?: number }): Promise<CacheAlarmCheckResult>
+  }
   modelComplete(input: {
     mod: string
     role?: string
@@ -143,6 +186,7 @@ export interface ModsContext {
   pty: {
     isAvailable(): Promise<boolean>
     screenStatus(): Promise<ScreenStatus | null>
+    consumeBypass(input: { mod: string; conversationId: string; hash: string }): Promise<{ matched: boolean; didSwitch: boolean }>
     requestEffortSwitch(req: EffortSwitchRequest): Promise<{ ok: boolean; reason?: string }>
   }
   userMarkdown(markdown: string, systemText?: string): Record<string, unknown>

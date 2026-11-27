@@ -1,20 +1,16 @@
 import crypto from 'node:crypto'
-import fs from 'node:fs/promises'
-import path from 'node:path'
 import type {
   CurrentEffortInfo,
   HookEvent,
   HookResult,
   ModRegistrar,
   ModsContext,
-  TranscriptSnapshot,
+  TranscriptSummary,
 } from '../mods-core/host/types.ts'
-import { shouldFreezeOnStep } from './cache-alarm.ts'
 import {
   NAMES,
   buildOrchestratorPrompt,
   buildStandalonePrompt,
-  clampLevelForModel,
   parseOrchestratorPick,
   parseStandalonePick,
 } from './classifier.ts'
@@ -26,40 +22,26 @@ function hashPrompt(text: string): string {
   return crypto.createHash('sha256').update(String(text || '').trim()).digest('hex').slice(0, 16)
 }
 
-function bypassPath(ctx: ModsContext, conversationId?: string): string {
-  const safe = String(conversationId || 'session').replace(/[^a-zA-Z0-9._-]/g, '_')
-  return `${ctx.paths.stateDir}/chats/${MOD}-${safe}.bypass.json`
-}
-
-async function consumeBypass(filePath: string, promptHash: string): Promise<{ matched: boolean; didSwitch: boolean }> {
-  try {
-    const raw = await fs.readFile(filePath, 'utf8')
-    const data = JSON.parse(raw) as { hash?: string; didSwitch?: boolean; at?: number }
-    await fs.unlink(filePath).catch(() => undefined)
-    if (data && data.hash === promptHash && Date.now() - (data.at || 0) < 120_000) {
-      return { matched: true, didSwitch: Boolean(data.didSwitch) }
-    }
-  } catch {
-    // No bypass file.
-  }
-  return { matched: false, didSwitch: false }
-}
-
 async function resolveCurrentState(
   ctx: ModsContext,
-  event: HookEvent,
-  transcript: TranscriptSnapshot,
+  summary: TranscriptSummary,
 ): Promise<CurrentEffortInfo> {
-  const info = transcript.detectCurrentEffort(event.modelName || '')
+  const info: CurrentEffortInfo = { ...summary.currentEffort }
   if (await ctx.pty.isAvailable()) {
     const status = await ctx.pty.screenStatus()
     if (status?.isOrchestrator) {
       info.isOrchestrator = true
       if (status.plannerLabel && !info.plannerModel) {
-        info.plannerModel = `gemini-4-${status.plannerLabel.toLowerCase()}-${info.plannerEffort || 'high'}`
+        info.plannerModel = status.plannerLabel
+      }
+      if (status.effortBadge && !info.plannerEffort) {
+        info.plannerEffort = status.effortBadge as CurrentEffortInfo['plannerEffort']
       }
     } else if (status?.effortBadge && !info.effort) {
       info.effort = status.effortBadge as CurrentEffortInfo['effort']
+      if (!info.modelId && status.modelLabel) {
+        info.modelId = status.modelLabel
+      }
     }
   }
   return info
@@ -77,7 +59,7 @@ export async function register(api: ModRegistrar): Promise<void> {
     void ctx.modelsCatalog({ backgroundRefresh: true }).catch(() => undefined)
   })
 
-  api.on('PreInvocation', async (ctx, event): Promise<HookResult> => {
+  api.on('PreInvocation', async (ctx, event: HookEvent): Promise<HookResult> => {
     const store = ctx.store(MOD)
     const cfg = await store.all()
     if (cfg.enabled === false) return {}
@@ -85,18 +67,17 @@ export async function register(api: ModRegistrar): Promise<void> {
     const text = String(event.lastUserInput || '').trim()
     if (!text || text.startsWith('/')) return {}
 
-    const chat = ctx.chatState(MOD, event.conversationId || 'session')
+    const convId = event.conversationId || 'session'
+    const chat = ctx.chatState(MOD, convId)
     const cState = await chat.all()
     if (cState.frozen) return {}
 
-    const transcript = await ctx.parseTranscript(event.transcriptPath)
-    const lastUser = transcript.lastUserStep()
-    const currentUserStep = lastUser ? lastUser.stepIndex : -1
+    const summary = await ctx.parseTranscript(event.transcriptPath, event.modelName)
+    const currentUserStep = summary.lastUser ? summary.lastUser.stepIndex : -1
     const promptHash = hashPrompt(text)
 
-    // Check bypass written by PTY supervisor (or Keep choice) for clean resume.
-    const bpFile = bypassPath(ctx, event.conversationId)
-    const bp = await consumeBypass(bpFile, promptHash)
+    // Consume bypass token written by PTY supervisor for clean resume.
+    const bp = await ctx.pty.consumeBypass({ mod: MOD, conversationId: convId, hash: promptHash })
     if (bp.matched) {
       await chat.patch({
         lastClassifiedUserStep: currentUserStep,
@@ -115,10 +96,8 @@ export async function register(api: ModRegistrar): Promise<void> {
     }
 
     const mode = cfg.mode === 'auto' ? 'auto' : 'suggest'
-    const current = await resolveCurrentState(ctx, event, transcript)
-    const catalog = (await ctx.modelsCatalog({ backgroundRefresh: true }).catch(() => null)) || { fetchedAt: 0, families: {} }
-    const families = catalog.families || {}
-    const lastReply = transcript.lastAssistantText(1200)
+    const current = await resolveCurrentState(ctx, summary)
+    const lastReply = summary.lastAssistant || ''
 
     if (current.isOrchestrator) {
       const prompt = buildOrchestratorPrompt(text, lastReply, current.plannerEffort, current.executorEffort)
@@ -127,8 +106,8 @@ export async function register(api: ModRegistrar): Promise<void> {
       const pick = parseOrchestratorPick(res.text)
       if (!pick) return {}
 
-      const planner = clampLevelForModel(pick.planner, current.plannerModel || 'neon', families)
-      const executor = clampLevelForModel(pick.executor, current.executorModel || 'hydrogen', families)
+      const planner = await ctx.clampEffort(pick.planner, current.plannerModel)
+      const executor = await ctx.clampEffort(pick.executor, current.executorModel)
       if (!planner || !executor) return {}
       if (planner === current.plannerEffort && executor === current.executorEffort) {
         await chat.patch({ lastClassifiedUserStep: currentUserStep, lastTurnHash: promptHash })
@@ -138,6 +117,7 @@ export async function register(api: ModRegistrar): Promise<void> {
       const curLabel = `${NAMES[current.plannerEffort as keyof typeof NAMES] || current.plannerEffort || '?'}/${NAMES[current.executorEffort as keyof typeof NAMES] || current.executorEffort || '?'}`
       if (await ctx.pty.isAvailable()) {
         const ipcRes = await ctx.pty.requestEffortSwitch({
+          mod: MOD,
           mode: 'orchestrator',
           planner,
           executor,
@@ -146,10 +126,9 @@ export async function register(api: ModRegistrar): Promise<void> {
           why: pick.why,
           interactive: mode === 'suggest',
           currentLabel: curLabel,
-          conversationId: String(event.conversationId || ''),
-          bypassFile: bpFile,
+          conversationId: String(convId),
           bypassHash: hashPrompt(RESUME_TRIGGER),
-          autoStoreFile: path.join(ctx.paths.stateDir, `${MOD}.json`),
+          autoPatch: { mode: 'auto', enabled: true },
         })
         if (ipcRes?.ok) {
           return {
@@ -169,14 +148,13 @@ export async function register(api: ModRegistrar): Promise<void> {
       }
     }
 
-    // Standalone model mode
     const prompt = buildStandalonePrompt(text, lastReply, current.effort)
     const res = await ctx.modelComplete({ mod: MOD, role: 'judge', prompt })
     if (!res.ok) return {}
     const pick = parseStandalonePick(res.text)
     if (!pick) return {}
 
-    const level = clampLevelForModel(pick.level, current.modelId || event.modelName || '', families)
+    const level = await ctx.clampEffort(pick.level, current.modelId || event.modelName || '')
     if (!level || level === current.effort) {
       await chat.patch({ lastClassifiedUserStep: currentUserStep, lastTurnHash: promptHash })
       return {}
@@ -185,6 +163,7 @@ export async function register(api: ModRegistrar): Promise<void> {
     const curLabel = NAMES[current.effort as keyof typeof NAMES] || current.effort || '?'
     if (await ctx.pty.isAvailable()) {
       const ipcRes = await ctx.pty.requestEffortSwitch({
+        mod: MOD,
         mode: 'standalone',
         standaloneLevel: level,
         prompt: text,
@@ -192,10 +171,9 @@ export async function register(api: ModRegistrar): Promise<void> {
         why: pick.why,
         interactive: mode === 'suggest',
         currentLabel: curLabel,
-        conversationId: String(event.conversationId || ''),
-        bypassFile: bpFile,
+        conversationId: String(convId),
         bypassHash: hashPrompt(RESUME_TRIGGER),
-        autoStoreFile: path.join(ctx.paths.stateDir, `${MOD}.json`),
+        autoPatch: { mode: 'auto', enabled: true },
       })
       if (ipcRes?.ok) {
         return {
@@ -215,16 +193,17 @@ export async function register(api: ModRegistrar): Promise<void> {
     }
   })
 
-  api.on('PostInvocation', async (ctx, event): Promise<HookResult> => {
-    const chat = ctx.chatState(MOD, event.conversationId || 'session')
+  api.on('PostInvocation', async (ctx, event) => {
+    const convId = event.conversationId || 'session'
+    const chat = ctx.chatState(MOD, convId)
     const cState = await chat.all()
     if (cState.frozen || !cState.watchNext) return {}
 
-    const transcript = await ctx.parseTranscript(event.transcriptPath)
-    const last = transcript.lastModelStep()
+    const summary = await ctx.parseTranscript(event.transcriptPath, event.modelName)
+    const last = summary.lastModel
     if (!last || last.inputTokens === 0) return {}
 
-    const check = shouldFreezeOnStep({
+    const check = await ctx.cacheAlarm.check({
       watched: true,
       inputTokens: last.inputTokens,
       cacheReadTokens: last.cacheReadTokens,
@@ -236,7 +215,7 @@ export async function register(api: ModRegistrar): Promise<void> {
     await chat.set('frozen', true)
     await ctx.log({
       file: `${MOD}.log`,
-      line: `cache alarm: ${last.model} rewrote ${check.wrote} tokens (read ${check.read}); freezing chat ${event.conversationId || ''}`,
+      line: `cache alarm: ${last.model} rewrote ${check.wrote} tokens (read ${check.read}); freezing chat ${convId}`,
     })
     return {
       injectSteps: [

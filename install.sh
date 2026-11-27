@@ -34,12 +34,15 @@ cat > "$MODS_DIR/registry.json" << EOF
 }
 EOF
 
+"$REPO_DIR/bin/agy-mods" config init
+
 echo "Installed:"
 echo "  - $REPO_DIR/bin/agy-mods (Go core binary)"
 echo "  - $BIN_DST/agy-mods -> $REPO_DIR/bin/agy-mods"
 echo "  - $PLUGINS_DST/mods-core -> $REPO_DIR/plugins/mods-core"
 echo "  - $PLUGINS_DST/effort-optimizer -> $REPO_DIR/plugins/effort-optimizer"
 echo "  - $MODS_DIR/registry.json"
+echo "  - $MODS_DIR/config.json"
 echo ""
 echo "Run with: agy-mods"
 echo "Optional shell alias: alias agy='agy-mods'"

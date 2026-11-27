@@ -1,13 +1,13 @@
 {
   "name": "agy-token-saving-mods",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --test 'plugins/**/*.test.ts'"
+    "test": "node --test 'tests/ts/**/*.test.ts'"
   },
   "dependencies": {}
 }

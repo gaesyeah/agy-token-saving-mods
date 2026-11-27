@@ -32,66 +32,6 @@ export function cleanWhy(raw: string): string {
     .slice(0, 90)
 }
 
-function stripEffortSuffix(modelId: string): string {
-  return String(modelId || '').toLowerCase().trim().replace(/-(low|medium|high|xhigh|max)$/i, '')
-}
-
-/**
- * Clamps a requested effort level to the closest level supported by `modelId`
- * in the dynamic `agy models` catalog (`families`). When `families` is empty
- * or the model is unknown, returns the normalized level unchanged.
- */
-export function clampLevelForModel(
-  level: string,
-  modelId = '',
-  families: Record<string, readonly EffortLevel[]> = {},
-): EffortLevel | '' {
-  const lvl = asLevel(level)
-  if (!lvl) return ''
-  const entries = Object.entries(families || {})
-  if (entries.length === 0) return lvl
-
-  const raw = String(modelId || '').toLowerCase().trim()
-  const base = stripEffortSuffix(raw)
-
-  let supported: readonly EffortLevel[] | null = null
-  if (base && Array.isArray(families[base]) && families[base].length > 0) {
-    supported = families[base]
-  } else if (raw) {
-    const sorted = entries
-      .filter(([, lvls]) => Array.isArray(lvls) && lvls.length > 0)
-      .sort((a, b) => b[0].length - a[0].length)
-    for (const [fam, lvls] of sorted) {
-      if (raw.includes(fam) || (base && fam.includes(base)) || fam.includes(raw)) {
-        supported = lvls
-        break
-      }
-      const tokens = fam.split(/[-_\s]+/).filter(t => t.length >= 4 && !/^(gemini|claude|pro)$/i.test(t))
-      if (tokens.some(t => raw.includes(t))) {
-        supported = lvls
-        break
-      }
-    }
-  }
-
-  if (!supported || supported.length === 0) return lvl
-  if (supported.includes(lvl)) return lvl
-
-  const targetIdx = LEVELS.indexOf(lvl)
-  let best = supported[0]
-  let bestDist = Infinity
-  for (const cand of supported) {
-    const idx = LEVELS.indexOf(cand)
-    if (idx < 0) continue
-    const dist = Math.abs(idx - targetIdx)
-    if (dist < bestDist || (dist === bestDist && idx < LEVELS.indexOf(best))) {
-      best = cand
-      bestDist = dist
-    }
-  }
-  return best
-}
-
 const BEN_FRAMEWORK = `Ask these four questions in this order and stop at the first yes:
 
 1. Will the person go back and forth with the assistant on this, or is it a simple task? Then low.

@@ -2,113 +2,35 @@ import path from 'node:path'
 import readline from 'node:readline'
 import { pathToFileURL } from 'node:url'
 import type {
-  CurrentEffortInfo,
+  CacheAlarmCheckResult,
   EffortLevel,
   HookEvent,
   HookHandler,
   HookResult,
-  ModelStep,
+  ModsConfig,
   ModsContext,
   ModsPaths,
   ModStore,
-  TranscriptSnapshot,
+  ScreenStatus,
+  TranscriptSummary,
 } from './types.ts'
 
 // Ensure plugin console.log never corrupts JSON-RPC stdout framing.
 console.log = (...args: unknown[]) => console.error(...args)
-
-const EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i
-
-function extractEffort(modelId: string): EffortLevel | '' {
-  const m = EFFORT_SUFFIX_RE.exec(String(modelId || '').trim())
-  return m ? (m[1].toLowerCase() as EffortLevel) : ''
-}
-
-function stripEffort(modelId: string): string {
-  return String(modelId || '').trim().replace(EFFORT_SUFFIX_RE, '')
-}
-
-export function wrapTranscriptSnapshot(raw: {
-  userInputs?: Array<{ stepIndex: number; text: string }>
-  modelSteps?: ModelStep[]
-}): TranscriptSnapshot {
-  const userInputs = raw?.userInputs || []
-  const modelSteps = raw?.modelSteps || []
-  return {
-    userInputs,
-    modelSteps,
-    lastUserStep() {
-      return userInputs.length ? userInputs[userInputs.length - 1] : null
-    },
-    lastAssistantText(maxChars = 1200) {
-      for (let i = modelSteps.length - 1; i >= 0; i -= 1) {
-        const t = (modelSteps[i].content || '').trim()
-        if (t) return t.slice(0, maxChars)
-      }
-      return ''
-    },
-    lastModelStep() {
-      return modelSteps.length ? modelSteps[modelSteps.length - 1] : null
-    },
-    previousModelStep() {
-      return modelSteps.length >= 2 ? modelSteps[modelSteps.length - 2] : null
-    },
-    detectCurrentEffort(modelName = ''): CurrentEffortInfo {
-      const mn = String(modelName || '')
-      const last = modelSteps.length ? modelSteps[modelSteps.length - 1] : null
-      const recentFamilies = new Set(modelSteps.slice(-6).map(s => stripEffort(s.model)).filter(Boolean))
-      const isOrchestrator = /orchestrator/i.test(mn) || (recentFamilies.size >= 2 && recentFamilies.has('gemini-4-hydrogen'))
-
-      if (!isOrchestrator) {
-        const modelId = last?.model || mn
-        return {
-          isOrchestrator: false,
-          modelId,
-          effort: extractEffort(modelId),
-          plannerModel: '',
-          plannerEffort: '',
-          executorModel: '',
-          executorEffort: '',
-        }
-      }
-
-      let executorModel = ''
-      let plannerModel = ''
-      for (let i = modelSteps.length - 1; i >= 0; i -= 1) {
-        const m = modelSteps[i].model
-        if (!m) continue
-        if (/hydrogen/i.test(m)) {
-          if (!executorModel) executorModel = m
-        } else if (!plannerModel) {
-          plannerModel = m
-        }
-        if (executorModel && plannerModel) break
-      }
-
-      if (!plannerModel && /orchestrator-neon/i.test(mn)) plannerModel = 'gemini-4-neon-high'
-      else if (!plannerModel && /orchestrator-argon/i.test(mn)) plannerModel = 'gemini-4-argon-high'
-      else if (!plannerModel && /orchestrator/i.test(mn)) plannerModel = 'gemini-4-carbon-high'
-
-      return {
-        isOrchestrator: true,
-        modelId: mn || plannerModel,
-        effort: extractEffort(plannerModel),
-        plannerModel,
-        plannerEffort: extractEffort(plannerModel),
-        executorModel,
-        executorEffort: extractEffort(executorModel),
-      }
-    },
-  }
-}
 
 type RpcPending = {
   resolve: (value: unknown) => void
   reject: (err: Error) => void
 }
 
+type DispatchMeta = {
+  lsAddress?: string
+  csrfToken?: string
+}
+
 let nextRpcId = 1
 const pendingRpc = new Map<number | string, RpcPending>()
+let activeMeta: DispatchMeta = {}
 
 function sendEnvelope(obj: Record<string, unknown>) {
   process.stdout.write(`${JSON.stringify(obj)}\n`)
@@ -151,9 +73,10 @@ function makeStoreProxy(modName: string, conversationId?: string): ModStore {
   }
 }
 
-function createCoreContext(paths: ModsPaths): ModsContext {
+export function createCoreContext(paths: ModsPaths): ModsContext {
   return {
     paths,
+    config: () => callCore<ModsConfig>('core.config'),
     switches: () => callCore('core.switches'),
     readSwitches: () => callCore('core.readSwitches'),
     writeSwitches: set => callCore('core.writeSwitches', { set }),
@@ -164,24 +87,32 @@ function createCoreContext(paths: ModsPaths): ModsContext {
     chatState: (modName, conversationId) => makeStoreProxy(modName, conversationId || 'session'),
     spent: input => callCore('core.spent', input),
     spend: () => callCore('core.spend'),
-    async parseTranscript(filePath?: string) {
-      const raw = await callCore<{ userInputs?: Array<{ stepIndex: number; text: string }>; modelSteps?: ModelStep[] }>(
-        'core.parseTranscript',
-        { filePath: filePath || '' },
-      )
-      return wrapTranscriptSnapshot(raw)
-    },
+    parseTranscript: (filePath = '', modelName = '') =>
+      callCore<TranscriptSummary>('core.parseTranscript', { filePath, modelName }),
     modelsCatalog: opts => callCore('core.modelsCatalog', opts || {}),
-    modelComplete: input => callCore('core.modelComplete', input),
+    async clampEffort(level: string, modelId = ''): Promise<EffortLevel | ''> {
+      const r = await callCore<{ level?: EffortLevel | '' }>('core.catalog.clamp', { level, modelId })
+      return r?.level || ''
+    },
+    cacheAlarm: {
+      check: input => callCore<CacheAlarmCheckResult>('core.cacheAlarm.check', input),
+    },
+    modelComplete: input =>
+      callCore('core.modelComplete', {
+        ...input,
+        lsAddress: activeMeta.lsAddress || '',
+        csrfToken: activeMeta.csrfToken || '',
+      }),
     pty: {
       async isAvailable() {
         const r = await callCore<{ available?: boolean }>('core.pty.isAvailable')
         return Boolean(r?.available)
       },
       async screenStatus() {
-        const r = await callCore<{ status?: unknown }>('core.pty.screenStatus')
-        return (r?.status as ModsContext['pty']['screenStatus'] extends () => Promise<infer R> ? R : never) ?? null
+        const r = await callCore<{ status?: ScreenStatus | null }>('core.pty.screenStatus')
+        return r?.status ?? null
       },
+      consumeBypass: input => callCore<{ matched: boolean; didSwitch: boolean }>('core.pty.consumeBypass', input),
       requestEffortSwitch: req => callCore('core.pty.requestEffortSwitch', req as unknown as Record<string, unknown>),
     },
     userMarkdown(markdown: string, systemText = '') {
@@ -199,6 +130,34 @@ type RegisteredEntry = {
   modName: string
   eventName: HookEvent['hookEventName']
   fn: HookHandler
+}
+
+export function mergeHookResults(results: Array<HookResult | void>): HookResult {
+  const injectSteps: Array<Record<string, unknown>> = []
+  let terminationBehavior: HookResult['terminationBehavior'] = ''
+  let decision = ''
+  let reason = ''
+
+  for (const res of results) {
+    if (!res || typeof res !== 'object') continue
+    if (Array.isArray(res.injectSteps) && res.injectSteps.length > 0) {
+      injectSteps.push(...res.injectSteps)
+    }
+    if (res.terminationBehavior === 'terminate') {
+      terminationBehavior = 'terminate'
+    } else if (res.terminationBehavior === 'force_continue' && terminationBehavior !== 'terminate') {
+      terminationBehavior = 'force_continue'
+    }
+    if (res.decision) decision = res.decision
+    if (res.reason) reason = res.reason
+  }
+
+  const out: HookResult = {}
+  if (injectSteps.length > 0) out.injectSteps = injectSteps
+  if (terminationBehavior) out.terminationBehavior = terminationBehavior
+  if (decision) out.decision = decision
+  if (reason) out.reason = reason
+  return out
 }
 
 let ctx: ModsContext | null = null
@@ -231,45 +190,33 @@ async function handleInit(params: { paths: ModsPaths; modFiles: string[] }) {
   return { ok: true, mods: loadedMods }
 }
 
-async function handleDispatch(params: { event: HookEvent; switches?: Record<string, unknown> }): Promise<HookResult> {
+async function handleDispatch(params: {
+  event: HookEvent
+  switches?: Record<string, unknown>
+  meta?: DispatchMeta
+}): Promise<HookResult> {
   if (!ctx || !params?.event?.hookEventName) return {}
   const sw = params.switches || {}
   const event = params.event
+  activeMeta = params.meta || {}
 
-  const injectSteps: Array<Record<string, unknown>> = []
-  let terminationBehavior: HookResult['terminationBehavior'] = ''
-  let decision = ''
-  let reason = ''
-
-  for (const entry of entries) {
-    if (entry.eventName !== event.hookEventName) continue
-    if (sw[entry.modName] === false) continue
-    try {
-      const res = await entry.fn(ctx, event)
-      if (!res || typeof res !== 'object') continue
-      if (Array.isArray(res.injectSteps) && res.injectSteps.length > 0) {
-        injectSteps.push(...res.injectSteps)
+  try {
+    const collected: Array<HookResult | void> = []
+    for (const entry of entries) {
+      if (entry.eventName !== event.hookEventName) continue
+      if (sw[entry.modName] === false) continue
+      try {
+        collected.push(await entry.fn(ctx, event))
+      } catch (err) {
+        await ctx
+          .log({ file: `${entry.modName}.log`, line: `hook ${event.hookEventName}: ${err instanceof Error ? err.message : String(err)}` })
+          .catch(() => undefined)
       }
-      if (res.terminationBehavior === 'terminate') {
-        terminationBehavior = 'terminate'
-      } else if (res.terminationBehavior === 'force_continue' && terminationBehavior !== 'terminate') {
-        terminationBehavior = 'force_continue'
-      }
-      if (res.decision) decision = res.decision
-      if (res.reason) reason = res.reason
-    } catch (err) {
-      await ctx
-        .log({ file: `${entry.modName}.log`, line: `hook ${event.hookEventName}: ${err instanceof Error ? err.message : String(err)}` })
-        .catch(() => undefined)
     }
+    return mergeHookResults(collected)
+  } finally {
+    activeMeta = {}
   }
-
-  const out: HookResult = {}
-  if (injectSteps.length > 0) out.injectSteps = injectSteps
-  if (terminationBehavior) out.terminationBehavior = terminationBehavior
-  if (decision) out.decision = decision
-  if (reason) out.reason = reason
-  return out
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]).endsWith('worker-host.ts')
@@ -291,7 +238,6 @@ if (isMain) {
       return
     }
 
-    // Response to our reverse core.* RPC call
     if (!msg.method && msg.id !== undefined) {
       const p = pendingRpc.get(msg.id)
       if (!p) return
@@ -301,14 +247,15 @@ if (isMain) {
       return
     }
 
-    // Incoming request from Go Core
     if (msg.method && msg.id !== undefined) {
       try {
         let result: unknown = {}
         if (msg.method === 'worker.init') {
           result = await handleInit(msg.params as unknown as { paths: ModsPaths; modFiles: string[] })
         } else if (msg.method === 'hook.dispatch') {
-          result = await handleDispatch(msg.params as unknown as { event: HookEvent; switches?: Record<string, unknown> })
+          result = await handleDispatch(
+            msg.params as unknown as { event: HookEvent; switches?: Record<string, unknown>; meta?: DispatchMeta },
+          )
         } else {
           throw new Error(`Unknown worker method ${msg.method}`)
         }
