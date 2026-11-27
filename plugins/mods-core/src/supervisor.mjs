@@ -73,10 +73,10 @@ export async function runSupervisor(agyArgs = []) {
     process.stdout.write(`\x1b7\x1b[${r};1H\x1b[2K\x1b8`)
   }
 
-  const pasteAndSubmitPrompt = async promptText => {
-    if (!promptText) return
-    writePty(`\x1b[200~${promptText}\x1b[201~`)
-    await sleep(60)
+  const submitResumePrompt = async resumeText => {
+    const text = (resumeText || 'Continue.').trim()
+    writePty(text)
+    await sleep(40)
     writePty('\r')
   }
 
@@ -113,6 +113,8 @@ export async function runSupervisor(agyArgs = []) {
     const deadline = Date.now() + 3000
     let steps = 0
     let sawPicker = false
+    let lastAttempt = { field: '', value: '', dir: '', repeats: 0 }
+    const lockedFields = {}
 
     while (Date.now() < deadline && steps < 28) {
       await sleep(70)
@@ -121,13 +123,36 @@ export async function runSupervisor(agyArgs = []) {
       if (!parsed.found) continue
       sawPicker = true
 
-      const action = nextKeyForOrchestrator(parsed, { planner, executor })
+      const action = nextKeyForOrchestrator(parsed, { planner, executor }, lockedFields)
       if (action === 'enter') {
         writePty(KEYS.enter)
         await sleep(220)
         return true
       }
       if (action === 'wait') continue
+
+      if (
+        (action === 'left' || action === 'right') &&
+        (parsed.focusedField === 'plannerEffort' || parsed.focusedField === 'executorEffort')
+      ) {
+        if (
+          lastAttempt.field === parsed.focusedField &&
+          lastAttempt.value === parsed.focusedEffort &&
+          lastAttempt.dir === action
+        ) {
+          lastAttempt.repeats += 1
+          if (lastAttempt.repeats >= 3) {
+            lockedFields[parsed.focusedField] = parsed.focusedEffort
+            lastAttempt = { field: '', value: '', dir: '', repeats: 0 }
+            continue
+          }
+        } else {
+          lastAttempt = { field: parsed.focusedField, value: parsed.focusedEffort, dir: action, repeats: 1 }
+        }
+      } else {
+        lastAttempt = { field: '', value: '', dir: '', repeats: 0 }
+      }
+
       writePty(KEYS[action])
       steps += 1
     }
@@ -182,7 +207,7 @@ export async function runSupervisor(agyArgs = []) {
           didSwitch: false,
           at: Date.now(),
         })
-        await pasteAndSubmitPrompt(req.prompt)
+        await submitResumePrompt(req.resumePrompt)
         return { ok: true, action: 'keep' }
       }
 
@@ -209,7 +234,7 @@ export async function runSupervisor(agyArgs = []) {
         clearFooterBanner()
       }
 
-      await pasteAndSubmitPrompt(req.prompt)
+      await submitResumePrompt(req.resumePrompt)
       return { ok: switched, action: choice }
     } finally {
       switching = false

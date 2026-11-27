@@ -2,8 +2,9 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { sendIpc } from './ipc.mjs'
-import { appendFile, ledger, log } from './log.mjs'
+import { log, appendFile, ledger } from './log.mjs'
 import { modelComplete } from './model-complete.mjs'
+import { getModelsCatalog } from './models-catalog.mjs'
 import { getPaths } from './paths.mjs'
 import { spendSummary, spent } from './spend.mjs'
 import { createChatState, createStore } from './state.mjs'
@@ -70,6 +71,7 @@ export function createContext(paths, sockPath = process.env.AGY_MODS_SOCK || '')
     spent: input => spent(paths, input),
     spend: () => spendSummary(paths),
     parseTranscript: filePath => parseTranscript(filePath),
+    modelsCatalog: opts => getModelsCatalog(paths, opts),
     modelComplete: input => modelComplete(paths, input),
     pty: {
       isAvailable: () => Boolean(sockPath),

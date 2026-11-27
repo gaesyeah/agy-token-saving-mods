@@ -1,3 +1,5 @@
+import { clampEffortFromCatalog } from '../mods-core/src/models-catalog.mjs'
+
 export const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max']
 
 export const NAMES = {
@@ -31,21 +33,12 @@ export function cleanWhy(raw) {
 }
 
 /**
- * Clamps a requested effort level to what the target model family supports in agy.
+ * Clamps a requested effort level using the dynamic `agy models` catalog.
  */
-export function clampLevelForModel(level, modelId = '') {
+export function clampLevelForModel(level, modelId = '', families = {}) {
   const lvl = asLevel(level)
   if (!lvl) return ''
-  const id = String(modelId || '').toLowerCase()
-
-  if (/gpt-oss-120b/.test(id)) return 'medium'
-  if (/neon|hydrogen/.test(id)) {
-    return lvl === 'max' ? 'xhigh' : lvl
-  }
-  if (/carbon|argon|flash|claude/.test(id)) {
-    return lvl === 'xhigh' || lvl === 'max' ? 'high' : lvl
-  }
-  return lvl === 'max' ? 'xhigh' : lvl
+  return clampEffortFromCatalog(lvl, modelId, families) || lvl
 }
 
 const BEN_FRAMEWORK = `Ask these four questions in this order and stop at the first yes:

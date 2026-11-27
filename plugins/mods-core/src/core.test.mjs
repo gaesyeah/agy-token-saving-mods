@@ -6,6 +6,7 @@ import test from 'node:test'
 import { dispatchEvent } from './dispatcher.mjs'
 import { sendIpc, startIpcServer } from './ipc.mjs'
 import { log } from './log.mjs'
+import { clampEffortFromCatalog, parseAgyModelsOutput } from './models-catalog.mjs'
 import { getPaths } from './paths.mjs'
 import { createVirtualScreen, nextKeyForOrchestrator, parseModelPicker, parseStatusFromLines } from './screen.mjs'
 import { addCall, dayKey, rowsOf, spent, spendSummary } from './spend.mjs'
@@ -190,4 +191,46 @@ test('dispatcher respects AGY_MODS_HELPER=1, switches off, and merges hook outpu
     const disabled = await dispatchEvent({ hookEventName: 'PreInvocation' }, { paths, modFiles: [modFile] })
     assert.deepEqual(disabled, {})
   })
+})
+
+test('parseAgyModelsOutput and clampEffortFromCatalog work dynamically without hardcoded limits', () => {
+  const sample = [
+    '\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)',
+    'gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)',
+    'gemini-4-neon-low              Gemini 4 Neon (Low)',
+    'gemini-4-neon-medium           Gemini 4 Neon (Medium)',
+    'gemini-4-carbon-low            Gemini 4 Carbon (Low)',
+    'gemini-4-carbon-high           Gemini 4 Carbon (High)',
+    'gemini-pro-orchestrator-neon   Orchestrator (Neon)',
+    'gpt-oss-120b-medium            GPT-OSS 120B (Medium)',
+  ].join('\n')
+
+  const families = parseAgyModelsOutput(sample)
+  assert.deepEqual(families['gemini-4-neon'], ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(families['gemini-4-carbon'], ['low', 'high'])
+  assert.deepEqual(families['gpt-oss-120b'], ['medium'])
+  assert.equal(families['gemini-pro-orchestrator-neon'], undefined)
+
+  assert.equal(clampEffortFromCatalog('max', 'gemini-4-neon-high', families), 'xhigh')
+  assert.equal(clampEffortFromCatalog('medium', 'gemini-4-carbon-high', families), 'low')
+  assert.equal(clampEffortFromCatalog('xhigh', 'gpt-oss-120b-medium', families), 'medium')
+  assert.equal(clampEffortFromCatalog('xhigh', 'brand-new-model-9', families), 'xhigh')
+})
+
+test('nextKeyForOrchestrator respects lockedFields when slider hits ceiling or floor', () => {
+  const atCeiling = parseModelPicker([
+    'Switch Model',
+    '> Orchestrator          (current)',
+    '▸ Planner      Gemini 4 Carbon       1 of 4    Effort  ◂ ●━━━━━━━●━━━━━━━◉ ▸ [high]',
+    '  Executor     Gemini 4 Hydrogen     1 of 2    Effort    ●━━━━━━━●━━━━━━━◉───────○    high',
+  ])
+  assert.equal(nextKeyForOrchestrator(atCeiling, { planner: 'xhigh', executor: 'low' }), 'right')
+  assert.equal(
+    nextKeyForOrchestrator(atCeiling, { planner: 'xhigh', executor: 'low' }, { plannerEffort: 'high' }),
+    'tab',
+  )
+  assert.equal(
+    nextKeyForOrchestrator(atCeiling, { planner: 'xhigh', executor: 'high' }, { plannerEffort: 'high' }),
+    'enter',
+  )
 })

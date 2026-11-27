@@ -16,7 +16,7 @@ import {
   parseOrchestratorPick,
   parseStandalonePick,
 } from './classifier.mjs'
-import { register } from './mod.mjs'
+import { RESUME_TRIGGER, register } from './mod.mjs'
 
 async function setupHarness({ mode = 'auto', picks = [], sockAvailable = false, transcriptRows = [] } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-effort-test-'))
@@ -46,6 +46,16 @@ async function setupHarness({ mode = 'auto', picks = [], sockAvailable = false, 
     chatState: (mod, id) => createChatState(paths, mod, id),
     log: async input => logs.push(input),
     parseTranscript: async p => parseTranscriptText(await fs.readFile(p || transcriptPath, 'utf8').catch(() => '')),
+    modelsCatalog: async () => ({
+      fetchedAt: Date.now(),
+      families: {
+        'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+        'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
+        'gemini-4-carbon': ['low', 'medium', 'high'],
+        'claude-sonnet-5-5': ['low', 'medium', 'high'],
+        'gpt-oss-120b': ['medium'],
+      },
+    }),
     modelComplete: async ({ prompt }) => {
       askedPrompts.push(prompt)
       const next = picks.shift()
@@ -102,12 +112,19 @@ test('classifier preserves Ben four-question framework and coding rules', () => 
   assert.equal(cleanWhy('a — b ships.'), 'a, b publish')
 })
 
-test('clampLevelForModel respects agy model family limits', () => {
-  assert.equal(clampLevelForModel('xhigh', 'gemini-4-neon-high'), 'xhigh')
-  assert.equal(clampLevelForModel('max', 'gemini-4-hydrogen-low'), 'xhigh')
-  assert.equal(clampLevelForModel('xhigh', 'gemini-4-carbon-high'), 'high')
-  assert.equal(clampLevelForModel('xhigh', 'claude-sonnet-5-5-high'), 'high')
-  assert.equal(clampLevelForModel('low', 'gpt-oss-120b-medium'), 'medium')
+test('clampLevelForModel respects dynamic catalog model family limits', () => {
+  const families = {
+    'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+    'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
+    'gemini-4-carbon': ['low', 'medium', 'high'],
+    'claude-sonnet-5-5': ['low', 'medium', 'high'],
+    'gpt-oss-120b': ['medium'],
+  }
+  assert.equal(clampLevelForModel('xhigh', 'gemini-4-neon-high', families), 'xhigh')
+  assert.equal(clampLevelForModel('max', 'gemini-4-hydrogen-low', families), 'xhigh')
+  assert.equal(clampLevelForModel('xhigh', 'gemini-4-carbon-high', families), 'high')
+  assert.equal(clampLevelForModel('xhigh', 'claude-sonnet-5-5-high', families), 'high')
+  assert.equal(clampLevelForModel('low', 'gpt-oss-120b-medium', families), 'medium')
 })
 
 for (const bust of [true, false]) {
@@ -140,17 +157,18 @@ for (const bust of [true, false]) {
       })
       assert.equal(pre1.terminationBehavior, 'terminate')
       assert.equal(h.switchCalls.length, 1)
+      assert.equal(h.switchCalls[0].resumePrompt, RESUME_TRIGGER)
 
       // Supervisor writes bypass file after switching
       const bpFile = h.switchCalls[0].bypassFile
       await fs.mkdir(path.dirname(bpFile), { recursive: true })
       await fs.writeFile(bpFile, JSON.stringify({ hash: h.switchCalls[0].bypassHash, didSwitch: true, at: Date.now() }))
 
-      // Re-entry passes cleanly without re-classifying
+      // Re-entry with short resume trigger passes cleanly without duplicating or re-classifying
       const preReentry = await h.handlers.PreInvocation(h.ctx, {
         hookEventName: 'PreInvocation',
         conversationId: 'c1',
-        lastUserInput: 'migre o banco',
+        lastUserInput: RESUME_TRIGGER,
         modelName: 'gemini-4-neon-high',
         transcriptPath: h.transcriptPath,
         invocationNum: 0,

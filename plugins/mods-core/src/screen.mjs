@@ -156,23 +156,30 @@ export function parseModelPicker(lines) {
 
 /**
  * Pure step planner for navigating the /model Orchestrator sliders.
+ * `lockedFields` records sliders that hit their ceiling/floor so navigation advances without timing out.
  * Returns: 'down' | 'tab' | 'left' | 'right' | 'enter' | 'wait'.
  */
-export function nextKeyForOrchestrator(parsed, target) {
+export function nextKeyForOrchestrator(parsed, target, lockedFields = {}) {
   if (!parsed?.found) return 'wait'
   if (!parsed.isSelected) return 'down'
 
   const wantPlanner = target.planner
   const wantExecutor = target.executor
 
-  if (
-    (!wantPlanner || parsed.plannerEffort === wantPlanner) &&
-    (!wantExecutor || parsed.executorEffort === wantExecutor)
-  ) {
+  const plannerOk =
+    !wantPlanner ||
+    parsed.plannerEffort === wantPlanner ||
+    (lockedFields.plannerEffort && lockedFields.plannerEffort === parsed.plannerEffort)
+  const executorOk =
+    !wantExecutor ||
+    parsed.executorEffort === wantExecutor ||
+    (lockedFields.executorEffort && lockedFields.executorEffort === parsed.executorEffort)
+
+  if (plannerOk && executorOk) {
     return 'enter'
   }
 
-  if (parsed.focusedField === 'plannerEffort' && wantPlanner) {
+  if (parsed.focusedField === 'plannerEffort' && wantPlanner && !plannerOk) {
     const curIdx = LEVEL_ORDER.indexOf(parsed.focusedEffort)
     const dstIdx = LEVEL_ORDER.indexOf(wantPlanner)
     if (curIdx >= 0 && dstIdx >= 0 && curIdx !== dstIdx) {
@@ -181,7 +188,7 @@ export function nextKeyForOrchestrator(parsed, target) {
     return 'tab'
   }
 
-  if (parsed.focusedField === 'executorEffort' && wantExecutor) {
+  if (parsed.focusedField === 'executorEffort' && wantExecutor && !executorOk) {
     const curIdx = LEVEL_ORDER.indexOf(parsed.focusedEffort)
     const dstIdx = LEVEL_ORDER.indexOf(wantExecutor)
     if (curIdx >= 0 && dstIdx >= 0 && curIdx !== dstIdx) {

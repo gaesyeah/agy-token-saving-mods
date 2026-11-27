@@ -70,6 +70,7 @@ export interface EffortSwitchRequest {
   planner?: EffortLevel
   executor?: EffortLevel
   prompt: string
+  resumePrompt?: string
   why?: string
   interactive?: boolean
   currentLabel: string
@@ -124,6 +125,10 @@ export interface ModsContext {
   spent(input: { mod: string; model: string; usage: ModsUsage }): Promise<void>
   spend(): Promise<{ today: SpendRow[]; week: SpendRow[] }>
   parseTranscript(filePath?: string): Promise<TranscriptSnapshot>
+  modelsCatalog(opts?: { refresh?: boolean; backgroundRefresh?: boolean }): Promise<{
+    fetchedAt: number
+    families: Record<string, EffortLevel[]>
+  }>
   modelComplete(input: {
     mod: string
     role?: string

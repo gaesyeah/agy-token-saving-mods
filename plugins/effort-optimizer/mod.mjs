@@ -12,6 +12,7 @@ import {
 } from './classifier.mjs'
 
 const MOD = 'effort-optimizer'
+export const RESUME_TRIGGER = 'Continue.'
 
 function hashPrompt(text) {
   return crypto.createHash('sha256').update(String(text || '').trim()).digest('hex').slice(0, 16)
@@ -61,6 +62,7 @@ export async function register(api) {
       lastClassifiedUserStep: -1,
       lastTurnHash: '',
     })
+    void ctx.modelsCatalog?.({ backgroundRefresh: true }).catch(() => undefined)
   })
 
   api.on('PreInvocation', async (ctx, event) => {
@@ -102,6 +104,8 @@ export async function register(api) {
 
     const mode = cfg.mode === 'auto' ? 'auto' : 'suggest'
     const current = await resolveCurrentState(ctx, event, transcript)
+    const catalog = (await ctx.modelsCatalog?.({ backgroundRefresh: true }).catch(() => null)) || { families: {} }
+    const families = catalog.families || {}
     const lastReply = transcript.lastAssistantText(1200)
 
     if (current.isOrchestrator) {
@@ -111,8 +115,8 @@ export async function register(api) {
       const pick = parseOrchestratorPick(res.text)
       if (!pick) return {}
 
-      const planner = clampLevelForModel(pick.planner, current.plannerModel || 'neon')
-      const executor = clampLevelForModel(pick.executor, current.executorModel || 'hydrogen')
+      const planner = clampLevelForModel(pick.planner, current.plannerModel || 'neon', families)
+      const executor = clampLevelForModel(pick.executor, current.executorModel || 'hydrogen', families)
       const same = planner === current.plannerEffort && executor === current.executorEffort
       if (same) {
         await chat.patch({ lastClassifiedUserStep: currentUserStep, lastTurnHash: promptHash })
@@ -121,17 +125,19 @@ export async function register(api) {
 
       const curLabel = `${NAMES[current.plannerEffort] || current.plannerEffort || '?'}/${NAMES[current.executorEffort] || current.executorEffort || '?'}`
       if (ctx.pty.isAvailable()) {
+        const resumeHash = hashPrompt(RESUME_TRIGGER)
         const ipcRes = await ctx.pty.requestEffortSwitch({
           mode: 'orchestrator',
           planner,
           executor,
           prompt: text,
+          resumePrompt: RESUME_TRIGGER,
           why: pick.why,
           interactive: mode === 'suggest',
           currentLabel: curLabel,
           conversationId: String(event.conversationId || ''),
           bypassFile: bpFile,
-          bypassHash: promptHash,
+          bypassHash: resumeHash,
           autoStoreFile: path.join(ctx.paths.stateDir, `${MOD}.json`),
         })
         if (ipcRes?.ok) {
@@ -159,7 +165,7 @@ export async function register(api) {
     const pick = parseStandalonePick(res.text)
     if (!pick) return {}
 
-    const level = clampLevelForModel(pick.level, current.modelId || event.modelName || '')
+    const level = clampLevelForModel(pick.level, current.modelId || event.modelName || '', families)
     if (!level || level === current.effort) {
       await chat.patch({ lastClassifiedUserStep: currentUserStep, lastTurnHash: promptHash })
       return {}
@@ -167,16 +173,18 @@ export async function register(api) {
 
     const curLabel = NAMES[current.effort] || current.effort || '?'
     if (ctx.pty.isAvailable()) {
+      const resumeHash = hashPrompt(RESUME_TRIGGER)
       const ipcRes = await ctx.pty.requestEffortSwitch({
         mode: 'standalone',
         standaloneLevel: level,
         prompt: text,
+        resumePrompt: RESUME_TRIGGER,
         why: pick.why,
         interactive: mode === 'suggest',
         currentLabel: curLabel,
         conversationId: String(event.conversationId || ''),
         bypassFile: bpFile,
-        bypassHash: promptHash,
+        bypassHash: resumeHash,
         autoStoreFile: path.join(ctx.paths.stateDir, `${MOD}.json`),
       })
       if (ipcRes?.ok) {
