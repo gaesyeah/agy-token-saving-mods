@@ -1,0 +1,5 @@
+#!/usr/bin/env node
+import { runSupervisor } from '../plugins/mods-core/src/supervisor.mjs'
+
+const code = await runSupervisor(process.argv.slice(2))
+process.exit(code)
