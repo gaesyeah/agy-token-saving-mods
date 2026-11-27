@@ -12,7 +12,7 @@ When the user invokes `/effort-optimizer` (with optional arguments `$ARGUMENTS`)
 
 1. Run:
    ```bash
-   node "$PLUGIN_ROOT/cli.mjs" $ARGUMENTS
+   node "$PLUGIN_ROOT/cli.ts" $ARGUMENTS
    ```
-   *(If `PLUGIN_ROOT` is unset, run `node ~/.gemini/config/plugins/effort-optimizer/cli.mjs $ARGUMENTS`.)*
+   *(If `PLUGIN_ROOT` is unset, run `node ~/.gemini/config/plugins/effort-optimizer/cli.ts $ARGUMENTS`.)*
 2. Show the command output concisely to the user.

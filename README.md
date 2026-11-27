@@ -1,52 +1,53 @@
 # agy-token-saving-mods
 
-Modular token-saving plugins for Google Antigravity CLI (`agy`), structured around a shared runtime engine (`mods-core`) and modular plugins (`effort-optimizer`, with room for future mods).
+Modular token-saving framework for Google Antigravity CLI (`agy`): **Go Core** (`bin/agy-mods`) + **Persistent TypeScript Worker Host** (Node 24 native `.ts`) communicating over **JSON-RPC 2.0 (stdio)**.
 
 ## Architecture
 
 ```text
 agy-token-saving-mods/
-├── bin/agy-mods                 # PTY Supervisor CLI (keeps 100% native agy TUI)
+├── core/
+│   ├── cmd/agy-mods/main.go        # Single Go binary: daemon/PTY supervisor, `hook` client, `mods`, `models`
+│   └── internal/                   # creack/pty, charmbracelet/x/vt, JSON-RPC worker manager, IPC, state, spend, catalog
 └── plugins/
-    ├── mods-core/               # Core engine: hooks dispatcher, IPC, @xterm/headless screen parser,
-    │                            # subscription helper runner (mods-helper), switches, spend, logs
-    └── effort-optimizer/        # Module: Ben's 4-question framework + Orchestrator (Planner/Executor) + Cache Alarm
+    ├── mods-core/
+    │   ├── hooks.json              # Calls `agy-mods hook`
+    │   └── host/worker-host.ts     # Single persistent Node 24 TS worker hosting all plugins/*.ts
+    └── effort-optimizer/           # TypeScript module: Ben's 4-question framework + Orchestrator + Cache Alarm
 ```
 
-### Why `mods-core` + `agy-mods`?
-- **`mods-core` (`hooks.json` + `src/dispatcher.mjs`)** intercepts `SessionStart`, `PreInvocation`, `PostInvocation`, and `Stop` once, loads enabled modules (`plugins/*/mod.mjs`), and provides a shared API (`ctx`).
-- **`agy-mods`** wraps `agy` in a thin PTY bridge (`pty-bridge.py` + `@xterm/headless`) and exposes a per-process Unix socket (`AGY_MODS_SOCK`). When `effort-optimizer` detects a mismatch, it can switch `/effort` (standalone) or `/model` (Orchestrator `Planner` + `Executor` sliders) live while preserving the full interactive TUI.
-- **No extra API keys or local models:** judge calls run on your Antigravity subscription (`gemini-3.8-flash-low` → fallback `gemini-4-hydrogen-low`) via the hidden minimal agent `mods-helper` (`excludeDefaultComponents: true`, ~390 input tokens) with `AGY_MODS_HELPER=1` recursion protection.
+### How it works
+- **`agy-mods` (Go daemon + PTY supervisor):** wraps `agy` in a native Go PTY (`creack/pty` + `charmbracelet/x/vt`), hosts a single warm `worker-host.ts` process via JSON-RPC 2.0, and switches `/effort` (standalone) or `/model` (Orchestrator `Planner` + `Executor`) live without leaving the native TUI.
+- **`agy-mods hook` (thin Go CLI):** spawned by `agy` hooks in milliseconds, forwards events over `$AGY_MODS_SOCK` to the warm worker (or runs one-shot if `agy` is started directly without `agy-mods`).
+- **Dynamic effort catalog:** `agy models` is cached for 12h (no hardcoded model limits) and `/model` navigation detects real slider bounds (`lockedFields`).
+- **Clean resume after `terminate`:** sends `Continue.` on re-entry so the already-saved `USER_INPUT` is never duplicated.
 
-## Installation
+## Installation & Tests
 
 ```bash
-npm install
+chmod +x install.sh
 ./install.sh
 ```
 
-Run `agy-mods` (or add `alias agy='agy-mods'` to your shell profile). If you run `agy` directly without `agy-mods`, `effort-optimizer` automatically falls back to advisory inline messages (`user_markdown`).
+Run tests:
 
-## Commands
+```bash
+go test -v -race ./...
+npm test
+```
 
-- `/effort-optimizer [auto|suggest|on|off|unfreeze|status]`
-  - `suggest` (default): shows a 1-key confirmation bar (`Enter` Switch · `a` Auto · `Esc` Keep) before spending tokens on the main model.
-  - `auto`: adjusts effort automatically on every prompt (both standalone and Orchestrator Planner/Executor).
-  - **Cache Alarm**: if changing effort causes ≥20,000 tokens to be rewritten (and `wrote > cache_read`), `effort-optimizer` freezes further level changes for that conversation and notifies you inline.
-- `/mods [status|on <mod>|off <mod>|spend]`
-  - Toggle modules globally in `~/.gemini/mods/switches.json` and view helper model spend.
+## Adding a new TypeScript module
 
-## Adding a new module
+Create `plugins/<my-mod>/plugin.json` and `plugins/<my-mod>/mod.ts`:
 
-Create `plugins/<my-mod>/plugin.json` and `plugins/<my-mod>/mod.mjs`:
+```ts
+import type { ModRegistrar } from '../mods-core/host/types.ts'
 
-```js
-export async function register(api) {
+export async function register(api: ModRegistrar) {
   api.on('PreInvocation', async (ctx, event) => {
-    // Use ctx.store, ctx.chatState, ctx.parseTranscript, ctx.modelComplete, ctx.pty, ctx.userMarkdown
     return {}
   })
 }
 ```
 
-Register the module path in `~/.gemini/mods/registry.json` (or re-run `./install.sh` after updating it).
+Register its path in `~/.gemini/mods/registry.json` (or re-run `./install.sh`).

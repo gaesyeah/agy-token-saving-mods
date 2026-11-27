@@ -1,5 +1,5 @@
 {
   "name": "mods-core",
-  "version": "0.1.0",
-  "description": "Shared runtime, PTY supervisor IPC, helper model runner, switches, logs and hook dispatcher for Antigravity token-saving mods"
+  "version": "0.2.0",
+  "description": "Go core daemon + persistent TypeScript worker host, PTY supervisor, helper runner, switches and logs for Antigravity token-saving mods"
 }

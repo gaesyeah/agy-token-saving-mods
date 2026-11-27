@@ -12,7 +12,7 @@ When the user invokes `/mods` (with optional arguments `$ARGUMENTS`):
 
 1. Run:
    ```bash
-   node "$PLUGIN_ROOT/src/mods-cli.mjs" $ARGUMENTS
+   agy-mods mods $ARGUMENTS
    ```
-   *(If `PLUGIN_ROOT` is unset, run `node ~/.gemini/config/plugins/mods-core/src/mods-cli.mjs $ARGUMENTS`.)*
+   *(If `agy-mods` is not in `PATH`, run `~/.local/bin/agy-mods mods $ARGUMENTS`.)*
 2. Show the command output concisely to the user. Do not modify other files unless the user explicitly asks.

@@ -3,28 +3,28 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node ./src/dispatcher.mjs",
+        "command": "command -v agy-mods >/dev/null 2>&1 && exec agy-mods hook || exec ~/.local/bin/agy-mods hook",
         "timeout": 15
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node ./src/dispatcher.mjs",
+        "command": "command -v agy-mods >/dev/null 2>&1 && exec agy-mods hook || exec ~/.local/bin/agy-mods hook",
         "timeout": 30
       }
     ],
     "PostInvocation": [
       {
         "type": "command",
-        "command": "node ./src/dispatcher.mjs",
+        "command": "command -v agy-mods >/dev/null 2>&1 && exec agy-mods hook || exec ~/.local/bin/agy-mods hook",
         "timeout": 15
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "node ./src/dispatcher.mjs",
+        "command": "command -v agy-mods >/dev/null 2>&1 && exec agy-mods hook || exec ~/.local/bin/agy-mods hook",
         "timeout": 15
       }
     ]
