@@ -5,100 +5,295 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/creack/pty"
-	"github.com/local/agy-token-saving-mods/core/pkg/catalog"
 	"github.com/local/agy-token-saving-mods/core/pkg/config"
 	"github.com/local/agy-token-saving-mods/core/pkg/ipc"
 	"github.com/local/agy-token-saving-mods/core/pkg/logx"
 	"github.com/local/agy-token-saving-mods/core/pkg/paths"
 	"github.com/local/agy-token-saving-mods/core/pkg/screen"
-	"github.com/local/agy-token-saving-mods/core/pkg/state"
 	"github.com/local/agy-token-saving-mods/core/pkg/worker"
 	"golang.org/x/term"
 )
 
-const (
-	keyTab   = "\t"
-	keyDown  = "\x1b[B"
-	keyRight = "\x1b[C"
-	keyLeft  = "\x1b[D"
-	keyEnter = "\r"
-	keyEsc   = "\x1b"
-)
-
-var navKeys = map[string]string{
-	"tab":   keyTab,
-	"down":  keyDown,
-	"right": keyRight,
-	"left":  keyLeft,
-	"enter": keyEnter,
-	"esc":   keyEsc,
-}
-
-type Supervisor struct {
+// PTYSupervisor owns the live agy child PTY, virtual screen, input buffering, and footer overlays.
+type PTYSupervisor struct {
 	paths  paths.Paths
-	screen *screen.VirtualScreen
+	cfg    *config.Service
+	logger logx.Logger
+	screen *screen.VirtualTerminal
+	banner *FooterBanner
 	ptmx   *os.File
 	ptyMu  sync.Mutex
 
-	suppressMu     sync.Mutex
-	suppressOutput bool
-	inputBuf       []byte
+	leaseMu     sync.Mutex
+	activeLease string
+	leaseOwner  string
+	buffering   bool
+	inputBuf    []byte
 
 	interactiveMu sync.Mutex
 	interactiveCh chan byte
-
-	switchMu  sync.Mutex
-	switching bool
 }
 
-func NewForTest(p paths.Paths, cols, rows int) *Supervisor {
-	return &Supervisor{
+func NewPTYSupervisor(p paths.Paths, cfg *config.Service, logger logx.Logger, out io.Writer, cols, rows int) *PTYSupervisor {
+	termScreen := screen.NewVirtualTerminal(cols, rows)
+	sup := &PTYSupervisor{
 		paths:  p,
-		screen: screen.New(cols, rows),
+		cfg:    cfg,
+		logger: logger,
+		screen: termScreen,
+	}
+	sup.banner = NewFooterBanner(out, sup.screen.Size)
+	return sup
+}
+
+func NewForTest(p paths.Paths, cols, rows int) *PTYSupervisor {
+	return NewPTYSupervisor(p, config.NewService(p), logx.NewStructuredLogger(p, "info", 0, 0), io.Discard, cols, rows)
+}
+
+func (s *PTYSupervisor) IsAvailable() bool { return true }
+
+func (s *PTYSupervisor) Notify(tone, text string, durationMs int) {
+	var d time.Duration
+	if durationMs > 0 {
+		d = time.Duration(durationMs) * time.Millisecond
+	}
+	s.banner.Notify(ParseTone(tone), text, d)
+}
+
+func (s *PTYSupervisor) ReadScreen(knownLevels []string) screen.Snapshot {
+	return s.screen.Snapshot(knownLevels)
+}
+
+func (s *PTYSupervisor) Acquire(owner string) (string, bool) {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	if s.activeLease != "" {
+		return "", false
+	}
+	leaseID := randomHex(8)
+	s.activeLease = leaseID
+	s.leaseOwner = owner
+	return leaseID, true
+}
+
+func (s *PTYSupervisor) takeBufferedLocked() []byte {
+	buf := s.inputBuf
+	s.inputBuf = nil
+	return buf
+}
+
+func (s *PTYSupervisor) Release(leaseID string) {
+	s.leaseMu.Lock()
+	if s.activeLease != leaseID {
+		s.leaseMu.Unlock()
+		return
+	}
+	buf := s.takeBufferedLocked()
+	s.buffering = false
+	s.activeLease = ""
+	s.leaseOwner = ""
+	s.leaseMu.Unlock()
+
+	s.banner.Clear()
+	if len(buf) > 0 {
+		s.writePTY(string(buf))
 	}
 }
 
-func (s *Supervisor) IsAvailable() bool { return true }
+func (s *PTYSupervisor) SetInputBuffering(leaseID string, enabled bool) error {
+	s.leaseMu.Lock()
+	if s.activeLease != leaseID {
+		s.leaseMu.Unlock()
+		return errors.New("invalid or expired PTY lease")
+	}
+	s.buffering = enabled
+	var buf []byte
+	if !enabled {
+		buf = s.takeBufferedLocked()
+	}
+	s.leaseMu.Unlock()
 
-func (s *Supervisor) ScreenStatus() *screen.Status {
-	st := s.screen.ReadStatusLine()
-	return &st
+	if len(buf) > 0 {
+		s.writePTY(string(buf))
+	}
+	return nil
 }
 
-func (s *Supervisor) RequestEffortSwitch(req worker.EffortSwitchRequest) map[string]any {
-	s.switchMu.Lock()
-	if s.switching {
-		s.switchMu.Unlock()
-		return map[string]any{"ok": false, "reason": "busy"}
-	}
-	s.switching = true
-	s.switchMu.Unlock()
+func (s *PTYSupervisor) IsBuffering() bool {
+	s.leaseMu.Lock()
+	defer s.leaseMu.Unlock()
+	return s.buffering
+}
 
-	go func() {
-		defer func() {
-			s.switchMu.Lock()
-			s.switching = false
-			s.switchMu.Unlock()
-		}()
-		s.handleEffortSwitch(req)
+func (s *PTYSupervisor) SendKeys(leaseID, data string) error {
+	s.leaseMu.Lock()
+	ok := s.activeLease == leaseID
+	s.leaseMu.Unlock()
+	if !ok {
+		return errors.New("invalid or expired PTY lease")
+	}
+	s.writePTY(data)
+	return nil
+}
+
+func (s *PTYSupervisor) WaitReady(ctx context.Context, leaseID string, timeoutMs int) bool {
+	s.leaseMu.Lock()
+	ok := s.activeLease == leaseID
+	s.leaseMu.Unlock()
+	if !ok {
+		return false
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 1200
+	}
+	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	var lastSnap string
+	stableCount := 0
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		lines := s.screen.Lines()
+		start := len(lines) - 6
+		if start < 0 {
+			start = 0
+		}
+		snap := strings.Join(lines[start:], "\n")
+		if snap == lastSnap && !strings.Contains(strings.ToLower(snap), "esc to interrupt") {
+			stableCount++
+			if stableCount >= 2 {
+				return true
+			}
+		} else {
+			lastSnap = snap
+			stableCount = 0
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *PTYSupervisor) WaitForScreen(ctx context.Context, leaseID string, contains []string, timeoutMs int) (screen.Snapshot, bool) {
+	s.leaseMu.Lock()
+	ok := s.activeLease == leaseID
+	s.leaseMu.Unlock()
+	if !ok {
+		return screen.Snapshot{}, false
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 1500
+	}
+	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	ticker := time.NewTicker(40 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		snap := s.screen.Snapshot(s.cfg.Load().EffortOrder)
+		joined := strings.ToLower(strings.Join(snap.Lines, "\n"))
+		matched := len(contains) > 0
+		for _, sub := range contains {
+			if !strings.Contains(joined, strings.ToLower(sub)) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return snap, true
+		}
+		if !time.Now().Before(deadline) {
+			return snap, false
+		}
+		select {
+		case <-ctx.Done():
+			return snap, false
+		case <-ticker.C:
+		}
+	}
+}
+
+func normalizeKeyByte(b byte) string {
+	switch b {
+	case '\r', '\n':
+		return "enter"
+	case 0x1b:
+		return "esc"
+	case 0x03:
+		return "ctrl-c"
+	default:
+		if b >= 0x20 && b <= 0x7e {
+			return strings.ToLower(string([]byte{b}))
+		}
+		return ""
+	}
+}
+
+func (s *PTYSupervisor) PromptBar(ctx context.Context, leaseID, text string, acceptKeys []string) (string, bool) {
+	s.leaseMu.Lock()
+	ok := s.activeLease == leaseID
+	s.leaseMu.Unlock()
+	if !ok {
+		return "", false
+	}
+
+	accept := map[string]bool{}
+	for _, k := range acceptKeys {
+		k = strings.ToLower(strings.TrimSpace(k))
+		if k != "" {
+			accept[k] = true
+		}
+	}
+
+	ch := make(chan byte, 16)
+	s.interactiveMu.Lock()
+	s.interactiveCh = ch
+	s.interactiveMu.Unlock()
+	s.banner.Draw(text)
+
+	defer func() {
+		s.interactiveMu.Lock()
+		s.interactiveCh = nil
+		s.interactiveMu.Unlock()
+		s.banner.Clear()
 	}()
 
-	return map[string]any{"ok": true, "accepted": true}
+	for {
+		select {
+		case <-ctx.Done():
+			return "", false
+		case b, open := <-ch:
+			if !open {
+				return "", false
+			}
+			keyName := normalizeKeyByte(b)
+			if keyName == "" {
+				continue
+			}
+			if len(accept) == 0 || accept[keyName] || keyName == "esc" || keyName == "ctrl-c" {
+				return keyName, true
+			}
+		}
+	}
 }
 
-func (s *Supervisor) writePTY(data string) {
+func (s *PTYSupervisor) writePTY(data string) {
 	s.ptyMu.Lock()
 	defer s.ptyMu.Unlock()
 	if s.ptmx != nil {
@@ -106,40 +301,8 @@ func (s *Supervisor) writePTY(data string) {
 	}
 }
 
-func (s *Supervisor) termRows() int {
-	if _, rows, err := term.GetSize(int(os.Stdout.Fd())); err == nil && rows > 0 {
-		return rows
-	}
-	return 40
-}
-
-func (s *Supervisor) drawFooterBanner(text string) {
-	r := s.termRows()
-	_, _ = fmt.Fprintf(os.Stdout, "\x1b7\x1b[%d;1H\x1b[2K\x1b[48;5;236m\x1b[38;5;214m %s \x1b[0m\x1b8", r, text)
-}
-
-func (s *Supervisor) clearFooterBanner() {
-	r := s.termRows()
-	_, _ = fmt.Fprintf(os.Stdout, "\x1b7\x1b[%d;1H\x1b[2K\x1b8", r)
-}
-
-func (s *Supervisor) SetSuppress(v bool) {
-	s.suppressMu.Lock()
-	s.suppressOutput = v
-	s.suppressMu.Unlock()
-}
-
-func (s *Supervisor) IsSuppressed() bool {
-	s.suppressMu.Lock()
-	defer s.suppressMu.Unlock()
-	return s.suppressOutput
-}
-
-// HandleUserInput routes user keystrokes cleanly:
-// - to interactiveCh if an interactive bar is active
-// - into inputBuf while suppressOutput is true (so keys never leak into /model)
-// - directly to writeFn otherwise.
-func (s *Supervisor) HandleUserInput(chunk []byte, writeFn func(string)) {
+// HandleUserInput routes keystrokes to an active PromptBar, buffers them during PTY automation, or passes through.
+func (s *PTYSupervisor) HandleUserInput(chunk []byte, writeFn func(string)) {
 	if len(chunk) == 0 {
 		return
 	}
@@ -156,8 +319,8 @@ func (s *Supervisor) HandleUserInput(chunk []byte, writeFn func(string)) {
 		return
 	}
 
-	s.suppressMu.Lock()
-	if s.suppressOutput {
+	s.leaseMu.Lock()
+	if s.buffering {
 		aborted := false
 		for _, b := range chunk {
 			if b == 0x1b || b == 0x03 {
@@ -166,254 +329,42 @@ func (s *Supervisor) HandleUserInput(chunk []byte, writeFn func(string)) {
 			}
 		}
 		if aborted {
-			s.suppressOutput = false
+			s.buffering = false
 			s.inputBuf = nil
-			s.suppressMu.Unlock()
-			s.clearFooterBanner()
+			s.leaseMu.Unlock()
+			s.banner.Clear()
 			if writeFn != nil {
 				writeFn(string(chunk))
 			}
 			return
 		}
 		s.inputBuf = append(s.inputBuf, chunk...)
-		s.suppressMu.Unlock()
+		s.leaseMu.Unlock()
 		return
 	}
-	s.suppressMu.Unlock()
+	s.leaseMu.Unlock()
 
 	if writeFn != nil {
 		writeFn(string(chunk))
 	}
 }
 
-func (s *Supervisor) FlushBufferedInput(writeFn func(string)) {
-	s.suppressMu.Lock()
+func (s *PTYSupervisor) FlushBufferedInput(writeFn func(string)) {
+	s.leaseMu.Lock()
 	buf := s.inputBuf
 	s.inputBuf = nil
-	s.suppressMu.Unlock()
+	s.leaseMu.Unlock()
 	if len(buf) > 0 && writeFn != nil {
 		writeFn(string(buf))
 	}
 }
 
-func (s *Supervisor) waitUntilPromptReady(timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	var lastSnap string
-	stableCount := 0
-	for time.Now().Before(deadline) {
-		lines := s.screen.Lines()
-		start := len(lines) - 6
-		if start < 0 {
-			start = 0
-		}
-		snap := strings.Join(lines[start:], "\n")
-		if snap == lastSnap && !strings.Contains(strings.ToLower(snap), "esc to interrupt") {
-			stableCount++
-			if stableCount >= 2 {
-				return
-			}
-		} else {
-			lastSnap = snap
-			stableCount = 0
-		}
-		time.Sleep(75 * time.Millisecond)
-	}
+func (s *PTYSupervisor) FeedVT(p []byte) {
+	s.screen.Feed(p)
 }
 
-func (s *Supervisor) submitResumePrompt(resume string) {
-	t := strings.TrimSpace(resume)
-	if t == "" {
-		t = "Continue."
-	}
-	s.writePTY(t)
-	time.Sleep(40 * time.Millisecond)
-	s.writePTY("\r")
-}
-
-func (s *Supervisor) applyStandaloneSwitch(level string) {
-	s.writePTY("/effort " + level)
-	time.Sleep(150 * time.Millisecond)
-	s.writePTY("\r")
-
-	deadline := time.Now().Add(900 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		time.Sleep(75 * time.Millisecond)
-		st := s.screen.ReadStatusLine()
-		if st.EffortBadge == level {
-			return
-		}
-		joined := strings.ToLower(strings.Join(st.RawLines, "\n"))
-		if strings.Contains(joined, "not adjustable") {
-			return
-		}
-	}
-}
-
-func (s *Supervisor) applyOrchestratorSwitch(planner, executor string) bool {
-	s.writePTY("/model")
-	time.Sleep(200 * time.Millisecond)
-	s.writePTY("\r")
-
-	deadline := time.Now().Add(3 * time.Second)
-	steps := 0
-	sawPicker := false
-	type attempt struct {
-		field   string
-		value   string
-		dir     string
-		repeats int
-	}
-	var last attempt
-	locked := map[string]string{}
-
-	for time.Now().Before(deadline) && steps < 28 {
-		time.Sleep(70 * time.Millisecond)
-		parsed := screen.ParseModelPicker(s.screen.Lines())
-		if !parsed.Found {
-			continue
-		}
-		sawPicker = true
-
-		action := screen.NextKeyForOrchestrator(parsed, screen.OrchestratorTarget{
-			Planner:  planner,
-			Executor: executor,
-		}, locked)
-		if action == "enter" {
-			s.writePTY(keyEnter)
-			time.Sleep(220 * time.Millisecond)
-			return true
-		}
-		if action == "wait" {
-			continue
-		}
-
-		if (action == "left" || action == "right") && (parsed.FocusedField == "plannerEffort" || parsed.FocusedField == "executorEffort") {
-			if last.field == parsed.FocusedField && last.value == parsed.FocusedEffort && last.dir == action {
-				last.repeats++
-				if last.repeats >= 3 {
-					locked[parsed.FocusedField] = parsed.FocusedEffort
-					last = attempt{}
-					continue
-				}
-			} else {
-				last = attempt{field: parsed.FocusedField, value: parsed.FocusedEffort, dir: action, repeats: 1}
-			}
-		} else {
-			last = attempt{}
-		}
-
-		if k, ok := navKeys[action]; ok {
-			s.writePTY(k)
-		}
-		steps++
-	}
-
-	if sawPicker {
-		s.writePTY(keyEsc)
-	}
-	return false
-}
-
-func (s *Supervisor) askInteractiveChoice(req worker.EffortSwitchRequest) string {
-	targetLabel := req.StandaloneLevel
-	if req.Mode == "orchestrator" {
-		targetLabel = fmt.Sprintf("Planner %s / Executor %s", req.Planner, req.Executor)
-	}
-	whyPart := ""
-	if req.Why != "" {
-		whyPart = " · " + req.Why
-	}
-	s.drawFooterBanner(fmt.Sprintf("⚡ Effort: %s (atual: %s)%s  [Enter] Trocar  [a] Auto  [Esc] Manter", targetLabel, req.CurrentLabel, whyPart))
-
-	ch := make(chan byte, 16)
-	s.interactiveMu.Lock()
-	s.interactiveCh = ch
-	s.interactiveMu.Unlock()
-	defer func() {
-		s.interactiveMu.Lock()
-		s.interactiveCh = nil
-		s.interactiveMu.Unlock()
-		s.clearFooterBanner()
-	}()
-
-	for b := range ch {
-		switch b {
-		case '\r', '\n', 'y', 'Y':
-			return "switch"
-		case 'a', 'A':
-			return "auto"
-		case 0x1b, 'n', 'N', 'q', 0x03:
-			return "keep"
-		}
-	}
-	return "keep"
-}
-
-func writeAtomicJSON(filePath string, payload map[string]any) {
-	_ = os.MkdirAll(filepath.Dir(filePath), 0o755)
-	b, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return
-	}
-	b = append(b, '\n')
-	tmp := fmt.Sprintf("%s.%d.tmp", filePath, os.Getpid())
-	if os.WriteFile(tmp, b, 0o644) == nil {
-		_ = os.Rename(tmp, filePath)
-	}
-}
-
-func (s *Supervisor) handleEffortSwitch(req worker.EffortSwitchRequest) {
-	modName := strings.TrimSpace(req.Mod)
-	if modName == "" {
-		modName = "mods-core"
-	}
-	bypassFile := req.BypassFile
-	if bypassFile == "" {
-		bypassFile = worker.BypassPath(s.paths, modName, req.ConversationID)
-	}
-
-	s.waitUntilPromptReady(1200 * time.Millisecond)
-
-	choice := "switch"
-	if req.Interactive {
-		choice = s.askInteractiveChoice(req)
-	}
-
-	if choice == "auto" && len(req.AutoPatch) > 0 {
-		st := state.OpenModStore(s.paths, modName)
-		_, _ = st.Patch(req.AutoPatch)
-	}
-
-	if choice == "keep" {
-		writeAtomicJSON(bypassFile, map[string]any{
-			"hash":      req.BypassHash,
-			"didSwitch": false,
-			"at":        time.Now().UnixMilli(),
-		})
-		s.submitResumePrompt(req.ResumePrompt)
-		return
-	}
-
-	writeAtomicJSON(bypassFile, map[string]any{
-		"hash":      req.BypassHash,
-		"didSwitch": true,
-		"at":        time.Now().UnixMilli(),
-	})
-
-	s.SetSuppress(true)
-	s.drawFooterBanner("⚡ Ajustando effort...")
-	if req.Mode == "orchestrator" {
-		if ok := s.applyOrchestratorSwitch(req.Planner, req.Executor); !ok {
-			logx.Log(s.paths, modName+".log", "orchestrator /model navigation timed out; falling back cleanly")
-		}
-	} else if req.StandaloneLevel != "" {
-		s.applyStandaloneSwitch(req.StandaloneLevel)
-	}
-	s.SetSuppress(false)
-	s.clearFooterBanner()
-
-	s.submitResumePrompt(req.ResumePrompt)
-	s.FlushBufferedInput(s.writePTY)
+func (s *PTYSupervisor) Banner() *FooterBanner {
+	return s.banner
 }
 
 func randomHex(n int) string {
@@ -422,19 +373,14 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-func Run(agyArgs []string) int {
-	p := paths.Resolve()
-	_, _ = config.EnsureDefault(p)
-
+// Run launches agy inside the Go PTY supervisor with IPC server and persistent TypeScript worker host.
+func Run(p paths.Paths, cfgSvc *config.Service, logger logx.Logger, newWorkerFn func(pty worker.PTYBridge) *worker.Manager, warmCatalogFn func(), agyArgs []string) int {
 	cols, rows := 120, 40
 	if c, r, err := term.GetSize(int(os.Stdout.Fd())); err == nil && c > 0 && r > 0 {
 		cols, rows = c, r
 	}
 
-	sup := &Supervisor{
-		paths:  p,
-		screen: screen.New(cols, rows),
-	}
+	sup := NewPTYSupervisor(p, cfgSvc, logger, os.Stdout, cols, rows)
 
 	go func() {
 		buf := make([]byte, 4096)
@@ -445,9 +391,11 @@ func Run(agyArgs []string) int {
 		}
 	}()
 
-	go func() { _ = catalog.Get(p, catalog.Options{BackgroundRefresh: true}) }()
+	if warmCatalogFn != nil {
+		go warmCatalogFn()
+	}
 
-	mgr := worker.NewManager(worker.Options{Paths: p, PTY: sup})
+	mgr := newWorkerFn(sup)
 	defer mgr.Close()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -474,11 +422,11 @@ func Run(agyArgs []string) int {
 			})
 			res, err := mgr.Dispatch(ctx, envelope.Event)
 			if err != nil {
-				return worker.HookResult{}, nil
+				return worker.SafeHookResult(envelope.Event, worker.HookResult{}), nil
 			}
-			return res, nil
+			return worker.SafeHookResult(envelope.Event, res), nil
 		case "get_status":
-			return map[string]any{"ok": true, "status": sup.ScreenStatus()}, nil
+			return map[string]any{"ok": true, "status": sup.ReadScreen(cfgSvc.Load().EffortOrder).Status}, nil
 		default:
 			return map[string]any{"ok": false, "error": "unknown IPC type"}, nil
 		}
@@ -521,6 +469,7 @@ func Run(agyArgs []string) int {
 			if c, r, err := term.GetSize(int(os.Stdout.Fd())); err == nil && c > 0 && r > 0 {
 				_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(c), Rows: uint16(r)})
 				sup.screen.Resize(c, r)
+				sup.banner.OnResize(120 * time.Millisecond)
 			}
 		}
 	}()
@@ -536,6 +485,7 @@ func Run(agyArgs []string) int {
 		}
 	}()
 
+	// Always pass PTY stdout through cleanly to keep agy's inline TUI cursor synchronized.
 	outDone := make(chan struct{})
 	go func() {
 		defer close(outDone)
@@ -544,9 +494,7 @@ func Run(agyArgs []string) int {
 			n, rerr := ptmx.Read(buf)
 			if n > 0 {
 				sup.screen.Feed(buf[:n])
-				if !sup.IsSuppressed() {
-					_, _ = os.Stdout.Write(buf[:n])
-				}
+				_, _ = os.Stdout.Write(buf[:n])
 			}
 			if rerr != nil {
 				return

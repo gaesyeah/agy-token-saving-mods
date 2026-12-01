@@ -8,11 +8,6 @@ argument-hint: "[auto|suggest|on|off|unfreeze|status]"
 
 Manage `effort-optimizer` settings (`auto`, `suggest`, `on`, `off`, `unfreeze`, `status`).
 
-When the user invokes `/effort-optimizer` (with optional arguments `$ARGUMENTS`):
+When invoked via `agy-mods`, `/effort-optimizer` runs locally inside `agy-mods` without calling the model or sandbox.
 
-1. Run:
-   ```bash
-   node "$PLUGIN_ROOT/cli.ts" $ARGUMENTS
-   ```
-   *(If `PLUGIN_ROOT` is unset, run `node ~/.gemini/config/plugins/effort-optimizer/cli.ts $ARGUMENTS`.)*
-2. Show the command output concisely to the user.
+If expanded without the supervisor, run `agy-mods cmd effort-optimizer $ARGUMENTS` (or `node "$PLUGIN_ROOT/cli.ts" $ARGUMENTS`) and display the output concisely.

@@ -1,5 +1,5 @@
 {
   "name": "mods-core",
-  "version": "0.3.0",
-  "description": "Go core daemon + persistent TypeScript worker host, PTY supervisor, helper runner, config, Cache Alarm and logs for Antigravity token-saving mods"
+  "version": "0.4.0",
+  "description": "Generic OO Go core daemon + persistent TypeScript SDK host, PTY lease supervisor, helper runner, config, catalog, and structured logs for Antigravity token-saving mods"
 }

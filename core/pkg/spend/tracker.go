@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/local/agy-token-saving-mods/core/pkg/config"
-	"github.com/local/agy-token-saving-mods/core/pkg/paths"
 	"github.com/local/agy-token-saving-mods/core/pkg/state"
 )
 
@@ -49,6 +48,16 @@ type dayEntry struct {
 
 type Day map[string]map[string]dayEntry
 
+// Tracker records and summarizes helper-model token spend using configured price cards.
+type Tracker struct {
+	cfg  *config.Service
+	repo *state.Repository
+}
+
+func NewTracker(cfg *config.Service, repo *state.Repository) *Tracker {
+	return &Tracker{cfg: cfg, repo: repo}
+}
+
 func compileCards(cards []config.PriceCard) []compiledCard {
 	if len(cards) == 0 {
 		cards = config.Default().Prices
@@ -71,6 +80,56 @@ func entryOf(model string, cards []compiledCard) *config.PriceCard {
 		}
 	}
 	return nil
+}
+
+func (t *Tracker) FamilyOf(model string) string {
+	return FamilyOf(model, t.cfg.Load().Prices...)
+}
+
+func (t *Tracker) USDOf(model string, u Usage) float64 {
+	return USDOf(model, u, t.cfg.Load().Prices...)
+}
+
+func (t *Tracker) Record(mod, model string, u Usage) {
+	cfg := t.cfg.Load()
+	st := t.repo.ModStore("mods-spend")
+	now := time.Now()
+	all := st.All()
+	cutoff := DayKey(now.AddDate(0, 0, -13))
+	todayKey := DayKey(now)
+
+	today := decodeDay(all[todayKey])
+	today = AddCall(today, mod, model, u, cfg.Prices...)
+
+	patch := map[string]any{todayKey: today}
+	for k := range all {
+		if k < cutoff {
+			patch[k] = nil
+		}
+	}
+	_, _ = st.Patch(patch)
+}
+
+func (t *Tracker) Summary() SummaryResult {
+	st := t.repo.ModStore("mods-spend")
+	now := time.Now()
+	all := st.All()
+	todayKey := DayKey(now)
+	weekCutoff := DayKey(now.AddDate(0, 0, -6))
+
+	today := decodeDay(all[todayKey])
+	var weekDays []Day
+	for k, v := range all {
+		if k >= weekCutoff {
+			if d := decodeDay(v); d != nil {
+				weekDays = append(weekDays, d)
+			}
+		}
+	}
+	return SummaryResult{
+		Today: RowsOf([]Day{today}),
+		Week:  RowsOf(weekDays),
+	}
 }
 
 func FamilyOf(model string, cards ...config.PriceCard) string {
@@ -124,15 +183,15 @@ func RowsOf(days []Day) []Row {
 	sum := map[string]Row{}
 	for _, day := range days {
 		for mod, models := range day {
-			for model, t := range models {
+			for model, entry := range models {
 				k := mod + "|" + model
 				r := sum[k]
 				r.Mod = mod
 				r.Model = model
-				r.Calls += t.Calls
-				r.In += t.In
-				r.Out += t.Out
-				r.USD += t.USD
+				r.Calls += entry.Calls
+				r.In += entry.In
+				r.Out += entry.Out
+				r.USD += entry.USD
 				sum[k] = r
 			}
 		}
@@ -163,46 +222,4 @@ func decodeDay(raw any) Day {
 		return nil
 	}
 	return d
-}
-
-func Record(p paths.Paths, mod, model string, u Usage) {
-	cfg := config.Load(p)
-	st := state.OpenModStore(p, "mods-spend")
-	now := time.Now()
-	all := st.All()
-	cutoff := DayKey(now.AddDate(0, 0, -13))
-	todayKey := DayKey(now)
-
-	today := decodeDay(all[todayKey])
-	today = AddCall(today, mod, model, u, cfg.Prices...)
-
-	patch := map[string]any{todayKey: today}
-	for k := range all {
-		if k < cutoff {
-			patch[k] = nil
-		}
-	}
-	_, _ = st.Patch(patch)
-}
-
-func Summary(p paths.Paths) SummaryResult {
-	st := state.OpenModStore(p, "mods-spend")
-	now := time.Now()
-	all := st.All()
-	todayKey := DayKey(now)
-	weekCutoff := DayKey(now.AddDate(0, 0, -6))
-
-	today := decodeDay(all[todayKey])
-	var weekDays []Day
-	for k, v := range all {
-		if k >= weekCutoff {
-			if d := decodeDay(v); d != nil {
-				weekDays = append(weekDays, d)
-			}
-		}
-	}
-	return SummaryResult{
-		Today: RowsOf([]Day{today}),
-		Week:  RowsOf(weekDays),
-	}
 }

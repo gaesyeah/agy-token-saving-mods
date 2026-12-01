@@ -1,5 +1,5 @@
 {
   "name": "effort-optimizer",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Picks the right reasoning effort (standalone and Orchestrator Planner/Executor) with Ben's four-question framework and Cache Alarm"
 }

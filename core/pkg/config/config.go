@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 
@@ -23,7 +23,8 @@ type OrchestratorConfig struct {
 }
 
 type CacheAlarmConfig struct {
-	BustTokens int64 `json:"bustTokens"`
+	BustTokens   int64 `json:"bustTokens"`
+	HotWindowSec int   `json:"hotWindowSec"`
 }
 
 type CatalogConfig struct {
@@ -35,6 +36,12 @@ type HelperConfig struct {
 	TimeoutMs int    `json:"timeoutMs"`
 }
 
+type LoggingConfig struct {
+	Level     string `json:"level"`
+	MaxBytes  int64  `json:"maxBytes"`
+	KeepBytes int64  `json:"keepBytes"`
+}
+
 type PriceCard struct {
 	Pattern   string  `json:"pattern"`
 	Name      string  `json:"name"`
@@ -44,33 +51,56 @@ type PriceCard struct {
 }
 
 type Config struct {
+	EffortOrder  []string              `json:"effortOrder"`
 	Roles        map[string]RoleConfig `json:"roles"`
 	Orchestrator OrchestratorConfig    `json:"orchestrator"`
 	CacheAlarm   CacheAlarmConfig      `json:"cacheAlarm"`
 	Catalog      CatalogConfig         `json:"catalog"`
 	Helper       HelperConfig          `json:"helper"`
+	Logging      LoggingConfig         `json:"logging"`
 	Prices       []PriceCard           `json:"prices"`
 }
 
+// Service manages reading, initializing, and merging ~/.gemini/mods/config.json.
+type Service struct {
+	paths paths.Paths
+}
+
+func NewService(p paths.Paths) *Service {
+	return &Service{paths: p}
+}
+
+func (s *Service) FilePath() string {
+	return s.paths.ConfigFile()
+}
+
+// Default returns a working configuration out of the box without pre-setup.
+func (s *Service) Default() Config {
+	return Default()
+}
+
+// Default returns the built-in default configuration.
 func Default() Config {
 	return Config{
+		EffortOrder: []string{"low", "medium", "high", "xhigh", "max"},
 		Roles: map[string]RoleConfig{
 			"judge": {
-				PreferPatterns: []string{"flash", "hydrogen", "haiku"},
+				PreferPatterns: []string{"flash", "hydrogen", "haiku", "carbon"},
 				PreferEffort:   "low",
-				Fallback:       []string{"gemini-3.8-flash-low", "gemini-4-hydrogen-low"},
+				Fallback:       []string{"gemini-4-hydrogen-low", "gemini-4-carbon-low"},
 			},
 			"standard": {
-				PreferPatterns: []string{"flash", "hydrogen", "sonnet"},
+				PreferPatterns: []string{"flash", "hydrogen", "carbon", "sonnet"},
 				PreferEffort:   "medium",
-				Fallback:       []string{"gemini-3.8-flash-medium", "gemini-4-hydrogen-medium"},
+				Fallback:       []string{"gemini-4-hydrogen-medium", "gemini-4-carbon-medium"},
 			},
 		},
 		Orchestrator: OrchestratorConfig{
-			ExecutorHints: []string{"hydrogen", "flash", "haiku", "mini"},
+			ExecutorHints: []string{"hydrogen", "flash", "haiku", "mini", "sonnet"},
 		},
 		CacheAlarm: CacheAlarmConfig{
-			BustTokens: 20_000,
+			BustTokens:   20_000,
+			HotWindowSec: 90,
 		},
 		Catalog: CatalogConfig{
 			CacheHours: 12,
@@ -79,8 +109,13 @@ func Default() Config {
 			AgentName: "mods-helper",
 			TimeoutMs: 20_000,
 		},
+		Logging: LoggingConfig{
+			Level:     "info",
+			MaxBytes:  2_000_000,
+			KeepBytes: 1_000_000,
+		},
 		Prices: []PriceCard{
-			{Pattern: `gemini-3\.8-flash|flash`, Name: "Gemini Flash", Input: 0.1, Output: 0.4, CacheRead: 0.01},
+			{Pattern: `flash`, Name: "Gemini Flash", Input: 0.1, Output: 0.4, CacheRead: 0.01},
 			{Pattern: `hydrogen`, Name: "Gemini 4 Hydrogen", Input: 0.15, Output: 0.6, CacheRead: 0.015},
 			{Pattern: `argon`, Name: "Gemini 4 Argon", Input: 1.0, Output: 5.0, CacheRead: 0.1},
 			{Pattern: `carbon`, Name: "Gemini 4 Carbon", Input: 2.0, Output: 10.0, CacheRead: 0.2},
@@ -92,13 +127,9 @@ func Default() Config {
 	}
 }
 
-func FilePath(p paths.Paths) string {
-	return filepath.Join(p.ModsDir, "config.json")
-}
-
-// EnsureDefault writes config.json with populated defaults only if it does not exist yet.
-func EnsureDefault(p paths.Paths) (bool, error) {
-	fp := FilePath(p)
+// EnsureDefault writes config.json with populated defaults only if missing.
+func (s *Service) EnsureDefault() (bool, error) {
+	fp := s.FilePath()
 	if _, err := os.Stat(fp); err == nil {
 		return false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -108,12 +139,12 @@ func EnsureDefault(p paths.Paths) (bool, error) {
 	if err := os.MkdirAll(filepath.Dir(fp), 0o755); err != nil {
 		return false, err
 	}
-	b, err := json.MarshalIndent(Default(), "", "  ")
+	b, err := json.MarshalIndent(s.Default(), "", "  ")
 	if err != nil {
 		return false, err
 	}
 	b = append(b, '\n')
-	tmp := fmt.Sprintf("%s.%d.%d.tmp", fp, os.Getpid(), rand.Int63())
+	tmp := fmt.Sprintf("%s.%d.%d.tmp", fp, os.Getpid(), rand.Int64())
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return false, err
 	}
@@ -123,11 +154,11 @@ func EnsureDefault(p paths.Paths) (bool, error) {
 	return true, nil
 }
 
-// Load ensures config.json exists (best-effort) and merges user overrides onto Default().
-func Load(p paths.Paths) Config {
-	_, _ = EnsureDefault(p)
-	def := Default()
-	raw, err := os.ReadFile(FilePath(p))
+// Load ensures config.json exists (best-effort) and merges user overrides onto Default.
+func (s *Service) Load() Config {
+	_, _ = s.EnsureDefault()
+	def := s.Default()
+	raw, err := os.ReadFile(s.FilePath())
 	if err != nil {
 		return def
 	}
@@ -137,6 +168,9 @@ func Load(p paths.Paths) Config {
 	}
 
 	out := def
+	if len(user.EffortOrder) > 0 {
+		out.EffortOrder = user.EffortOrder
+	}
 	if len(user.Roles) > 0 {
 		merged := make(map[string]RoleConfig, len(def.Roles)+len(user.Roles))
 		for k, v := range def.Roles {
@@ -166,6 +200,9 @@ func Load(p paths.Paths) Config {
 	if user.CacheAlarm.BustTokens > 0 {
 		out.CacheAlarm.BustTokens = user.CacheAlarm.BustTokens
 	}
+	if user.CacheAlarm.HotWindowSec > 0 {
+		out.CacheAlarm.HotWindowSec = user.CacheAlarm.HotWindowSec
+	}
 	if user.Catalog.CacheHours > 0 {
 		out.Catalog.CacheHours = user.Catalog.CacheHours
 	}
@@ -174,6 +211,15 @@ func Load(p paths.Paths) Config {
 	}
 	if user.Helper.TimeoutMs > 0 {
 		out.Helper.TimeoutMs = user.Helper.TimeoutMs
+	}
+	if user.Logging.Level != "" {
+		out.Logging.Level = user.Logging.Level
+	}
+	if user.Logging.MaxBytes > 0 {
+		out.Logging.MaxBytes = user.Logging.MaxBytes
+	}
+	if user.Logging.KeepBytes > 0 {
+		out.Logging.KeepBytes = user.Logging.KeepBytes
 	}
 	if len(user.Prices) > 0 {
 		out.Prices = user.Prices

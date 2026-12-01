@@ -4,24 +4,18 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import type {
-  CurrentEffortInfo,
-  EffortLevel,
-  EffortSwitchRequest,
-  HookHandler,
-  ModelStep,
-  ModsConfig,
-  ModsContext,
+  CommandResult,
+  ModContextAPI,
   ModStore,
+  ModsConfig,
+  PTYLeaseAPI,
+  ScreenSnapshot,
   TranscriptSummary,
-} from '../../plugins/mods-core/host/types.ts'
-import {
-  buildOrchestratorPrompt,
-  buildStandalonePrompt,
-  cleanWhy,
-  parseOrchestratorPick,
-  parseStandalonePick,
-} from '../../plugins/effort-optimizer/classifier.ts'
-import { RESUME_TRIGGER, register } from '../../plugins/effort-optimizer/mod.ts'
+} from '../../sdk/ts/types.ts'
+import { PluginHost } from '../../sdk/ts/host.ts'
+import { StandaloneEffortSwitcher, OrchestratorEffortSwitcher } from '../../plugins/effort-optimizer/switchers.ts'
+import { EffortScale } from '../../plugins/effort-optimizer/effort-scale.ts'
+import { EffortOptimizerMod, buildResumePrompt } from '../../plugins/effort-optimizer/mod.ts'
 
 function makeFileStore(filePath: string): ModStore {
   async function readAll(): Promise<Record<string, unknown>> {
@@ -54,9 +48,9 @@ function makeFileStore(filePath: string): ModStore {
   }
 }
 
-function summarizeTranscript(raw: string, modelName = ''): TranscriptSummary {
+function summarizeGenericTranscript(raw: string): TranscriptSummary {
   const userInputs: Array<{ stepIndex: number; text: string }> = []
-  const modelSteps: ModelStep[] = []
+  const modelSteps: TranscriptSummary['modelSteps'] = []
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue
     try {
@@ -67,6 +61,7 @@ function summarizeTranscript(raw: string, modelName = ''): TranscriptSummary {
       } else if (e.type === 'PLANNER_RESPONSE' || e.source === 'MODEL') {
         modelSteps.push({
           stepIndex: idx,
+          createdAt: typeof e.created_at === 'string' ? e.created_at : undefined,
           model: String(e.model || ''),
           inputTokens: Number(e.input_tokens || 0),
           cacheReadTokens: Number(e.cache_read_tokens || 0),
@@ -79,94 +74,79 @@ function summarizeTranscript(raw: string, modelName = ''): TranscriptSummary {
       // ignore
     }
   }
-
-  const lastUser = userInputs.length ? userInputs[userInputs.length - 1] : null
-  const lastModel = modelSteps.length ? modelSteps[modelSteps.length - 1] : null
-  const previousModel = modelSteps.length >= 2 ? modelSteps[modelSteps.length - 2] : null
-  let lastAssistant = ''
-  for (let i = modelSteps.length - 1; i >= 0; i -= 1) {
-    if (modelSteps[i].content.trim()) {
-      lastAssistant = modelSteps[i].content.trim().slice(0, 1200)
-      break
-    }
-  }
-
-  let currentEffort: CurrentEffortInfo
-  if (/orchestrator/i.test(modelName)) {
-    let plannerModel = ''
-    let executorModel = ''
-    for (let i = modelSteps.length - 1; i >= 0; i -= 1) {
-      const mod = modelSteps[i].model
-      if (/hydrogen/i.test(mod) && !executorModel) executorModel = mod
-      else if (!/hydrogen/i.test(mod) && !plannerModel) plannerModel = mod
-    }
-    const pm = /-(low|medium|high|xhigh|max)$/i.exec(plannerModel)
-    const em = /-(low|medium|high|xhigh|max)$/i.exec(executorModel)
-    currentEffort = {
-      isOrchestrator: true,
-      modelId: modelName,
-      effort: (pm ? pm[1].toLowerCase() : '') as EffortLevel | '',
-      plannerModel,
-      plannerEffort: (pm ? pm[1].toLowerCase() : '') as EffortLevel | '',
-      executorModel,
-      executorEffort: (em ? em[1].toLowerCase() : '') as EffortLevel | '',
-    }
-  } else {
-    const modelId = lastModel?.model || modelName
-    const m = /-(low|medium|high|xhigh|max)$/i.exec(modelId)
-    currentEffort = {
-      isOrchestrator: false,
-      modelId,
-      effort: (m ? m[1].toLowerCase() : '') as EffortLevel | '',
-      plannerModel: '',
-      plannerEffort: '',
-      executorModel: '',
-      executorEffort: '',
-    }
-  }
-
+  const distinctModels = Array.from(new Set(modelSteps.map(m => m.model).filter(Boolean)))
+  const lastAssistant = [...modelSteps].reverse().find(m => m.content.trim())?.content.trim().slice(0, 1200) || ''
   return {
     userInputs,
     modelSteps,
-    lastUser,
+    lastUser: userInputs.length ? userInputs[userInputs.length - 1] : null,
     lastAssistant,
-    lastModel,
-    previousModel,
-    currentEffort,
+    lastModel: modelSteps.length ? modelSteps[modelSteps.length - 1] : null,
+    previousModel: modelSteps.length >= 2 ? modelSteps[modelSteps.length - 2] : null,
+    distinctModels,
   }
 }
 
 async function setupHarness({
   mode = 'auto',
   picks = [],
-  sockAvailable = false,
+  ptyAvailable = false,
+  screenSnap = null,
+  promptBarKey = 'enter',
   transcriptRows = [],
 }: {
   mode?: 'auto' | 'suggest'
   picks?: Array<Record<string, unknown>>
-  sockAvailable?: boolean
+  ptyAvailable?: boolean
+  screenSnap?: ScreenSnapshot | null
+  promptBarKey?: string
   transcriptRows?: Array<Record<string, unknown>>
 } = {}) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-effort-suite-'))
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-effort-oo-'))
   const stateDir = path.join(dir, 'state')
   await makeFileStore(path.join(stateDir, 'effort-optimizer.json')).patch({ mode, enabled: true })
 
   const transcriptPath = path.join(dir, 'transcript.jsonl')
   await fs.writeFile(transcriptPath, transcriptRows.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8')
 
-  const handlers: Record<string, HookHandler> = {}
-  await register({
-    name: 'effort-optimizer',
-    on(evt, fn) {
-      handlers[evt] = fn
-    },
-  })
+  const mod = new EffortOptimizerMod()
+  await mod.register()
+  const hooks = new Map(mod.getHooks().map(h => [h.eventName, h.fn]))
+  const cmds = new Map(mod.getCommands().map(c => [c.name, c.fn]))
 
   const askedPrompts: string[] = []
-  const switchCalls: EffortSwitchRequest[] = []
+  const sentKeys: string[] = []
+  const notifications: Array<{ tone: string; text: string; durationMs?: number }> = []
   let activeBypass: { mod: string; conversationId: string; hash: string; didSwitch: boolean } | null = null
+  let leaseReleased = false
 
-  const ctx: ModsContext = {
+  const fakeLease: PTYLeaseAPI = {
+    leaseId: 'lease-1',
+    readScreen: async () => screenSnap,
+    setInputBuffering: async () => undefined,
+    promptBar: async () => ({ ok: true, key: promptBarKey }),
+    sendKeys: async data => {
+      sentKeys.push(data)
+    },
+    waitReady: async () => true,
+    waitForScreen: async () => ({ matched: true, snapshot: screenSnap || undefined }),
+    release: async () => {
+      leaseReleased = true
+    },
+  }
+
+  const defaultConfig: ModsConfig = {
+    effortOrder: ['low', 'medium', 'high', 'xhigh', 'max'],
+    roles: {},
+    orchestrator: { executorHints: ['hydrogen', 'flash', 'haiku', 'mini', 'sonnet'] },
+    cacheAlarm: { bustTokens: 20_000, hotWindowSec: 90 },
+    catalog: { cacheHours: 12 },
+    helper: { agentName: 'mods-helper', timeoutMs: 20_000 },
+    logging: { level: 'debug', maxBytes: 2_000_000, keepBytes: 1_000_000 },
+    prices: [],
+  }
+
+  const ctx: ModContextAPI = {
     paths: {
       home: dir,
       geminiDir: `${dir}/.gemini`,
@@ -177,51 +157,57 @@ async function setupHarness({
       stateDir,
       repoRoot: dir,
     },
-    config: async () => ({} as ModsConfig),
+    config: async () => defaultConfig,
     switches: async () => ({}),
     readSwitches: async () => ({}),
     writeSwitches: async () => undefined,
     log: async () => undefined,
+    modLogger: () => ({
+      log: async () => undefined,
+      debug: async () => undefined,
+      info: async () => undefined,
+      warn: async () => undefined,
+      error: async () => undefined,
+    }),
     append: async () => undefined,
     ledger: async () => undefined,
-    store: mod => makeFileStore(path.join(stateDir, `${mod}.json`)),
-    chatState: (mod, id) => makeFileStore(path.join(stateDir, 'chats', `${mod}-${id}.json`)),
+    store: m => makeFileStore(path.join(stateDir, `${m}.json`)),
+    chatState: (m, id) => makeFileStore(path.join(stateDir, 'chats', `${m}-${id}.json`)),
     spent: async () => undefined,
     spend: async () => ({ today: [], week: [] }),
-    parseTranscript: async (p, m) => summarizeTranscript(await fs.readFile(p || transcriptPath, 'utf8').catch(() => ''), m || ''),
+    parseTranscript: async p => summarizeGenericTranscript(await fs.readFile(p || transcriptPath, 'utf8').catch(() => '')),
     modelsCatalog: async () => ({ fetchedAt: Date.now(), families: {} }),
     clampEffort: async (level, modelId = '') => {
-      if (/carbon|claude/i.test(modelId) && (level === 'xhigh' || level === 'max')) return 'high'
-      if (/gpt-oss-120b/i.test(modelId)) return 'medium'
-      if (level === 'max') return 'xhigh'
-      return level as EffortLevel
-    },
-    cacheAlarm: {
-      check: async ({ watched, inputTokens = 0, cacheReadTokens = 0 }) => {
-        const wrote = Math.max(0, inputTokens - cacheReadTokens)
-        return { bust: watched && wrote >= 20_000 && wrote > cacheReadTokens, wrote, read: cacheReadTokens }
-      },
+      if (/claude/i.test(modelId) && (level === 'xhigh' || level === 'max')) return 'high'
+      return level
     },
     modelComplete: async ({ prompt }) => {
       askedPrompts.push(prompt)
       const next = picks.shift()
-      if (!next) return { ok: false, model: 'gemini-3.8-flash-low', text: '', error: 'no fake' }
-      return { ok: true, model: 'gemini-3.8-flash-low', text: JSON.stringify(next) }
+      if (!next) return { ok: false, model: 'gemini-4-hydrogen-low', text: '', error: 'no fake' }
+      return { ok: true, model: 'gemini-4-hydrogen-low', text: JSON.stringify(next) }
+    },
+    sys: {
+      openUrl: async () => undefined,
+      copyClipboard: async () => undefined,
     },
     pty: {
-      isAvailable: async () => sockAvailable,
-      screenStatus: async () => null,
-      consumeBypass: async ({ mod, conversationId, hash }) => {
-        if (activeBypass && activeBypass.mod === mod && activeBypass.conversationId === conversationId && activeBypass.hash === hash) {
+      isAvailable: async () => ptyAvailable,
+      readScreen: async () => screenSnap,
+      notify: async input => {
+        notifications.push(input)
+      },
+      tryAcquire: async () => (ptyAvailable ? fakeLease : null),
+      setBypass: async b => {
+        activeBypass = b
+      },
+      consumeBypass: async ({ mod: m, conversationId, hash }) => {
+        if (activeBypass && activeBypass.mod === m && activeBypass.conversationId === conversationId && activeBypass.hash === hash) {
           const out = { matched: true, didSwitch: activeBypass.didSwitch }
           activeBypass = null
           return out
         }
         return { matched: false, didSwitch: false }
-      },
-      requestEffortSwitch: async req => {
-        switchCalls.push(req)
-        return { ok: true }
       },
     },
     userMarkdown(markdown: string, systemText = '') {
@@ -230,77 +216,186 @@ async function setupHarness({
   }
 
   return {
-    transcriptPath,
-    handlers,
+    mod,
+    hooks,
+    cmds,
     ctx,
+    transcriptPath,
     askedPrompts,
-    switchCalls,
-    setBypass(mod: string, conversationId: string, hash: string, didSwitch: boolean) {
-      activeBypass = { mod, conversationId, hash, didSwitch }
-    },
+    sentKeys,
+    notifications,
+    getBypass: () => activeBypass,
+    isLeaseReleased: () => leaseReleased,
     cleanup: () => fs.rm(dir, { recursive: true, force: true }),
   }
 }
 
-test('classifier preserves Ben four-question framework and coding rules', () => {
-  const prompt = buildStandalonePrompt('por que esse teste falha?', 'anterior', 'high')
-  assert.match(prompt, /diagnosing a bug, explaining how code behaves, or reviewing a diff is at least medium/)
-  assert.match(prompt, /data or database migration is high/)
+test('Anexo 1: local /effort-optimizer command updates mode with zero LLM calls', async () => {
+  const h = await setupHarness({ mode: 'auto' })
+  try {
+    const cmdFn = h.cmds.get('effort-optimizer')!
+    const res = (await cmdFn(h.ctx, { command: 'effort-optimizer', args: ['suggest'], rawArgs: 'suggest' })) as CommandResult
+    assert.equal(res.handled, true)
+    assert.match(res.markdown, /suggest/)
+    assert.equal(await h.ctx.store('effort-optimizer').get('mode'), 'suggest')
+    assert.equal(h.askedPrompts.length, 0)
+  } finally {
+    await h.cleanup()
+  }
+})
 
-  const orchPrompt = buildOrchestratorPrompt('migre a tabela users', '', 'high', 'high')
-  assert.match(orchPrompt, /"planner":/)
-  assert.match(orchPrompt, /"executor":/)
+test('Anexo 6: resume prompt is anchored to the latest user prompt instead of bare Continue', () => {
+  const r = buildResumePrompt('oi')
+  assert.notEqual(r, 'Continue.')
+  assert.match(r, /\("oi"\)/)
+  assert.match(r, /Ignore any earlier cancelled or interrupted request/)
+})
 
-  assert.deepEqual(parseStandalonePick('```json\n{"level":"xhigh","why":"heavy — ship it."}\n```'), {
-    level: 'xhigh',
-    why: 'heavy, publish it',
+test('Anexo 7: Claude Opus + Sonnet Orchestrator with stale screenStatus resolves as Orchestrator, not Standalone', async () => {
+  const h = await setupHarness({
+    mode: 'auto',
+    picks: [{ planner: 'high', executor: 'high', why: 'critical multi-service architecture' }],
+    ptyAvailable: true,
+    screenSnap: {
+      lines: [
+        'Switch Model',
+        '> Orchestrator (current)',
+        '▸ Planner      Claude Opus 5.5       1 of 4    Effort  ◂ ●━━━━━━━◉ ▸ [low]',
+        '  Executor     Claude Sonnet 5.5     1 of 2    Effort    ●━━━━━━━◉───○    high',
+      ],
+      cols: 100,
+      rows: 30,
+      status: {
+        rawLines: [],
+        modelLabel: 'auto · Orchestrator · Claude Opus 5.5 · low',
+        isOrchestrator: true,
+        plannerLabel: 'Claude Opus 5.5',
+        variantBadge: 'low',
+        stale: true,
+      },
+    },
+    transcriptRows: [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'implemente arquitetura distribuida' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'claude-opus-5-5-low', content: 'a' },
+      { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'claude-sonnet-5-5-low', content: 'b' },
+    ],
   })
-  assert.deepEqual(parseOrchestratorPick('{"planner":"high","executor":"medium","why":"ok"}'), {
-    planner: 'high',
-    executor: 'medium',
-    why: 'ok',
-  })
-  assert.equal(cleanWhy('a — b ships.'), 'a, b publish')
+
+  try {
+    await h.hooks.get('SessionStart')!(h.ctx, { hookEventName: 'SessionStart', conversationId: 'orch7' })
+    const res = await h.hooks.get('PreInvocation')!(h.ctx, {
+      hookEventName: 'PreInvocation',
+      conversationId: 'orch7',
+      lastUserInput: 'implemente arquitetura distribuida',
+      modelName: 'claude-opus-5-5-low',
+      transcriptPath: h.transcriptPath,
+    })
+    assert.equal(res?.terminationBehavior, 'terminate')
+    const msg = (res?.injectSteps?.[0]?.errorMessage as { userMessage: string }).userMessage
+    assert.match(msg, /Planner High \/ Executor High/)
+    await h.mod.lastBackgroundTask
+    assert.equal(h.isLeaseReleased(), true)
+    assert.ok(h.sentKeys.includes('/model'))
+    assert.ok(h.sentKeys.some(k => k.includes('Ignore any earlier cancelled')))
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('Anexo 7 fallback: StandaloneEffortSwitcher falls back to Orchestrator /model picker when "not adjustable"', async () => {
+  const scale = new EffortScale()
+  let readCount = 0
+  let fellBackToModel = false
+  const sent: string[] = []
+
+  const lease: PTYLeaseAPI = {
+    leaseId: 'l2',
+    readScreen: async () => {
+      readCount += 1
+      if (readCount <= 2) {
+        return {
+          lines: ['/effort high', 'Effort level is not adjustable for Orchestrator'],
+          cols: 80,
+          rows: 24,
+          status: {
+            rawLines: ['/effort high', 'Effort level is not adjustable for Orchestrator'],
+            modelLabel: 'Orchestrator',
+            isOrchestrator: true,
+          },
+        }
+      }
+      return {
+        lines: [
+          'Switch Model',
+          '> Orchestrator (current)',
+          '▸ Planner   Claude Opus 5.5   Effort [high]',
+          '  Executor  Claude Sonnet 5.5 Effort high',
+        ],
+        cols: 80,
+        rows: 24,
+        status: { rawLines: [], modelLabel: 'Orchestrator', isOrchestrator: true },
+      }
+    },
+    setInputBuffering: async () => undefined,
+    promptBar: async () => ({ ok: false, key: '' }),
+    sendKeys: async d => {
+      sent.push(d)
+      if (d === '/model') fellBackToModel = true
+    },
+    waitReady: async () => true,
+    waitForScreen: async () => ({ matched: true }),
+    release: async () => undefined,
+  }
+
+  const switcher = new StandaloneEffortSwitcher(scale, new OrchestratorEffortSwitcher(scale))
+  const ok = await switcher.apply(lease, { standaloneLevel: 'high' })
+  assert.equal(ok, true)
+  assert.equal(fellBackToModel, true)
+  assert.ok(sent.includes('/effort high'))
+  assert.ok(sent.includes('/model'))
 })
 
 for (const bust of [true, false]) {
-  test(`Cache Alarm ${bust ? 'freezes' : 'does not freeze'} chat when cache rewrite is ${bust ? 'large' : 'small'}`, async () => {
-    const wrote = bust ? 70_000 : 800
+  test(`Cache Alarm ${bust ? 'freezes' : 'does not freeze'} chat when cache rewrite is ${bust ? 'large' : 'small'} within hot window`, async () => {
+    const uncachedIn = bust ? 70_000 : 9_589
+    const cacheRead = bust ? 1_000 : 351_257
     const h = await setupHarness({
       mode: 'auto',
       picks: [{ level: 'high', why: 'migração de banco' }, { level: 'high', why: 'nao deve rodar se frozen' }],
-      sockAvailable: true,
+      ptyAvailable: true,
+      screenSnap: {
+        lines: ['auto · Gemini 4 Neon · medium'],
+        cols: 80,
+        rows: 24,
+        status: { rawLines: ['auto · Gemini 4 Neon · medium'], modelLabel: 'Gemini 4 Neon', isOrchestrator: false, variantBadge: 'medium' },
+      },
       transcriptRows: [
         { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'migre o banco' },
-        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-medium', input_tokens: 60_500, cache_read_tokens: 60_000, content: 'ok' },
+        { step_index: 1, created_at: '2026-12-01T23:10:00Z', source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-medium', input_tokens: 2_192, cache_read_tokens: 358_419, content: 'ok' },
       ],
     })
 
     try {
-      await h.handlers.SessionStart(h.ctx, { hookEventName: 'SessionStart', conversationId: 'c1' })
-
-      const pre1 = await h.handlers.PreInvocation(h.ctx, {
+      await h.hooks.get('SessionStart')!(h.ctx, { hookEventName: 'SessionStart', conversationId: 'c1' })
+      const pre1 = await h.hooks.get('PreInvocation')!(h.ctx, {
         hookEventName: 'PreInvocation',
         conversationId: 'c1',
         lastUserInput: 'migre o banco',
         modelName: 'gemini-4-neon-medium',
         transcriptPath: h.transcriptPath,
-        invocationNum: 0,
       })
       assert.equal(pre1?.terminationBehavior, 'terminate')
-      assert.equal(h.switchCalls.length, 1)
-      assert.equal(h.switchCalls[0].mod, 'effort-optimizer')
-      assert.equal(h.switchCalls[0].resumePrompt, RESUME_TRIGGER)
+      await h.mod.lastBackgroundTask
 
-      h.setBypass('effort-optimizer', 'c1', h.switchCalls[0].bypassHash, true)
-
-      const preReentry = await h.handlers.PreInvocation(h.ctx, {
+      const bypass = h.getBypass()
+      assert.ok(bypass)
+      const resumeMsg = buildResumePrompt('migre o banco')
+      const preReentry = await h.hooks.get('PreInvocation')!(h.ctx, {
         hookEventName: 'PreInvocation',
         conversationId: 'c1',
-        lastUserInput: RESUME_TRIGGER,
+        lastUserInput: resumeMsg,
         modelName: 'gemini-4-neon-high',
         transcriptPath: h.transcriptPath,
-        invocationNum: 0,
       })
       assert.deepEqual(preReentry, {})
       assert.equal(h.askedPrompts.length, 1)
@@ -309,26 +404,31 @@ for (const bust of [true, false]) {
         h.transcriptPath,
         JSON.stringify({
           step_index: 2,
+          created_at: '2026-12-01T23:10:15Z',
           source: 'MODEL',
           type: 'PLANNER_RESPONSE',
           model: 'gemini-4-neon-high',
-          input_tokens: 1000 + wrote,
-          cache_read_tokens: 1000,
+          input_tokens: uncachedIn,
+          cache_read_tokens: cacheRead,
           content: 'done',
         }) + '\n',
       )
 
-      const post = await h.handlers.PostInvocation(h.ctx, {
+      const post = await h.hooks.get('PostInvocation')!(h.ctx, {
         hookEventName: 'PostInvocation',
         conversationId: 'c1',
         transcriptPath: h.transcriptPath,
       })
 
       if (bust) {
+        assert.equal(h.notifications.length, 1)
+        assert.equal(h.notifications[0].tone, 'freeze')
+        assert.match(h.notifications[0].text, /Cache reescrito/)
         assert.equal(post?.injectSteps?.length, 1)
         const md = (post?.injectSteps?.[0]?.systemMessage as { metadata: { user_markdown: string } }).metadata.user_markdown
         assert.match(md, /reescreveu o cache/)
       } else {
+        assert.equal(h.notifications.length, 0)
         assert.deepEqual(post, {})
       }
 
@@ -336,97 +436,178 @@ for (const bust of [true, false]) {
         h.transcriptPath,
         JSON.stringify({ step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'e agora?' }) + '\n',
       )
-      await h.handlers.PreInvocation(h.ctx, {
+      const nextPre = await h.hooks.get('PreInvocation')!(h.ctx, {
         hookEventName: 'PreInvocation',
         conversationId: 'c1',
         lastUserInput: 'e agora?',
         modelName: 'gemini-4-neon-high',
         transcriptPath: h.transcriptPath,
-        invocationNum: 0,
       })
       assert.equal(h.askedPrompts.length, bust ? 1 : 2)
+      if (bust) {
+        const freezeMd = (nextPre?.injectSteps?.[0]?.systemMessage as { metadata: { user_markdown: string } }).metadata.user_markdown
+        assert.match(freezeMd, /chat congelado/)
+      }
     } finally {
       await h.cleanup()
     }
   })
 }
 
-test('Orchestrator mode classifies Planner and Executor separately and requests PTY switch', async () => {
+test('Cache Alarm skips false positive after idle/restart (>90s since previous same-family step)', async () => {
   const h = await setupHarness({
     mode: 'auto',
-    picks: [{ planner: 'high', executor: 'low', why: 'complex plan, simple edit' }],
-    sockAvailable: true,
+    picks: [{ level: 'low', why: 'greeting' }],
+    ptyAvailable: true,
+    screenSnap: {
+      lines: ['auto · Gemini 4 Neon · high'],
+      cols: 80,
+      rows: 24,
+      status: { rawLines: ['auto · Gemini 4 Neon · high'], modelLabel: 'Gemini 4 Neon', isOrchestrator: false, variantBadge: 'high' },
+    },
     transcriptRows: [
-      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'planeje e renomeie o campo' },
-      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-medium', content: 'a' },
-      { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-high', content: 'b' },
+      { step_index: 719, created_at: '2026-12-01T23:05:58Z', source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 2_148, cache_read_tokens: 349_108, content: 'old' },
+      { step_index: 740, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'oi' },
     ],
   })
+
   try {
-    await h.handlers.SessionStart(h.ctx, { hookEventName: 'SessionStart', conversationId: 'orch1' })
-    const res = await h.handlers.PreInvocation(h.ctx, {
+    await h.hooks.get('SessionStart')!(h.ctx, { hookEventName: 'SessionStart', conversationId: 'idle1' })
+    await h.hooks.get('PreInvocation')!(h.ctx, {
       hookEventName: 'PreInvocation',
-      conversationId: 'orch1',
-      lastUserInput: 'planeje e renomeie o campo',
-      modelName: 'gemini-pro-orchestrator-neon',
+      conversationId: 'idle1',
+      lastUserInput: 'oi',
+      modelName: 'gemini-4-neon-high',
       transcriptPath: h.transcriptPath,
-      invocationNum: 0,
     })
-    assert.equal(res?.terminationBehavior, 'terminate')
-    assert.equal(h.switchCalls.length, 1)
-    assert.equal(h.switchCalls[0].mode, 'orchestrator')
-    assert.equal(h.switchCalls[0].planner, 'high')
-    assert.equal(h.switchCalls[0].executor, 'low')
-    assert.equal(h.switchCalls[0].interactive, false)
+    await h.mod.lastBackgroundTask
+    await h.hooks.get('PreInvocation')!(h.ctx, {
+      hookEventName: 'PreInvocation',
+      conversationId: 'idle1',
+      lastUserInput: buildResumePrompt('oi'),
+      modelName: 'gemini-4-neon-low',
+      transcriptPath: h.transcriptPath,
+    })
+
+    // 3m58s later after idle/restart -> must NOT falsely freeze!
+    await fs.appendFile(
+      h.transcriptPath,
+      JSON.stringify({
+        step_index: 744,
+        created_at: '2026-12-01T23:09:56Z',
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-low',
+        input_tokens: 360_468,
+        cache_read_tokens: 0,
+        content: 'oi!',
+      }) + '\n',
+    )
+
+    const post = await h.hooks.get('PostInvocation')!(h.ctx, {
+      hookEventName: 'PostInvocation',
+      conversationId: 'idle1',
+      transcriptPath: h.transcriptPath,
+    })
+    assert.deepEqual(post, {})
+    assert.equal(h.notifications.length, 0)
+    assert.equal(await h.ctx.chatState('effort-optimizer', 'idle1').get('frozen'), false)
   } finally {
     await h.cleanup()
   }
 })
 
-test('Advisory fallback without PTY supervisor emits userMarkdown and never blocks', async () => {
+test('Advisory fallback without PTY supervisor and fail-open on judge error', async () => {
   const h = await setupHarness({
     mode: 'suggest',
     picks: [{ level: 'low', why: 'simple greeting' }],
-    sockAvailable: false,
+    ptyAvailable: false,
     transcriptRows: [{ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'oi' }],
   })
   try {
-    await h.handlers.SessionStart(h.ctx, { hookEventName: 'SessionStart', conversationId: 'adv1' })
-    const res = await h.handlers.PreInvocation(h.ctx, {
+    const res = await h.hooks.get('PreInvocation')!(h.ctx, {
       hookEventName: 'PreInvocation',
       conversationId: 'adv1',
       lastUserInput: 'oi',
       modelName: 'gemini-4-neon-high',
       transcriptPath: h.transcriptPath,
-      invocationNum: 0,
     })
     assert.equal(res?.terminationBehavior, undefined)
-    assert.equal(res?.injectSteps?.length, 1)
     const md = (res?.injectSteps?.[0]?.systemMessage as { metadata: { user_markdown: string } }).metadata.user_markdown
     assert.match(md, /\/effort low/)
+
+    // Next prompt fails open when picks queue is empty.
+    const failRes = await h.hooks.get('PreInvocation')!(h.ctx, {
+      hookEventName: 'PreInvocation',
+      conversationId: 'adv2',
+      lastUserInput: 'outro oi',
+      modelName: 'gemini-4-neon-high',
+      transcriptPath: h.transcriptPath,
+    })
+    assert.deepEqual(failRes, {})
   } finally {
     await h.cleanup()
   }
 })
 
-test('Fail-open when modelComplete fails', async () => {
+test('Resume prefix immunity prevents re-classifying anchored resume prompt even without bypass', async () => {
   const h = await setupHarness({
     mode: 'auto',
-    picks: [],
-    sockAvailable: true,
+    picks: [{ level: 'low', why: 'should never be asked' }],
+    ptyAvailable: true,
     transcriptRows: [{ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'oi' }],
   })
   try {
-    const res = await h.handlers.PreInvocation(h.ctx, {
+    const res = await h.hooks.get('PreInvocation')!(h.ctx, {
       hookEventName: 'PreInvocation',
-      conversationId: 'fail1',
+      conversationId: 'loop1',
+      lastUserInput: buildResumePrompt('oi') + '/model',
+      modelName: 'gemini-4-neon-high',
+      transcriptPath: h.transcriptPath,
+    })
+    assert.deepEqual(res, {})
+    assert.equal(h.askedPrompts.length, 0)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('30s circuit-breaker blocks terminating the same prompt twice in a row', async () => {
+  const h = await setupHarness({
+    mode: 'auto',
+    picks: [
+      { level: 'low', why: 'simple greeting' },
+      { level: 'low', why: 'should not terminate twice' },
+    ],
+    ptyAvailable: true,
+    screenSnap: {
+      lines: ['auto · Gemini 4 Neon · high'],
+      cols: 80,
+      rows: 24,
+      status: { rawLines: ['auto · Gemini 4 Neon · high'], modelLabel: 'Gemini 4 Neon', isOrchestrator: false, variantBadge: 'high' },
+    },
+    transcriptRows: [{ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'oi' }],
+  })
+  try {
+    const first = await h.hooks.get('PreInvocation')!(h.ctx, {
+      hookEventName: 'PreInvocation',
+      conversationId: 'cb1',
       lastUserInput: 'oi',
       modelName: 'gemini-4-neon-high',
       transcriptPath: h.transcriptPath,
-      invocationNum: 0,
     })
-    assert.deepEqual(res, {})
-    assert.equal(h.switchCalls.length, 0)
+    assert.equal(first?.terminationBehavior, 'terminate')
+    await h.mod.lastBackgroundTask
+
+    const second = await h.hooks.get('PreInvocation')!(h.ctx, {
+      hookEventName: 'PreInvocation',
+      conversationId: 'cb1',
+      lastUserInput: 'oi',
+      modelName: 'gemini-4-neon-high',
+      transcriptPath: h.transcriptPath,
+    })
+    assert.deepEqual(second, {})
+    assert.equal(h.askedPrompts.length, 1)
   } finally {
     await h.cleanup()
   }

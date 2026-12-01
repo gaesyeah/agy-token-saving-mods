@@ -6,6 +6,7 @@ import (
 	"strings"
 )
 
+// Paths holds resolved workspace, config, state, and log directories for agy-mods.
 type Paths struct {
 	Home      string `json:"home"`
 	GeminiDir string `json:"geminiDir"`
@@ -17,6 +18,7 @@ type Paths struct {
 	RepoRoot  string `json:"repoRoot"`
 }
 
+// Resolve builds Paths from AGY_MODS_HOME / AGY_MODS_REPO or standard defaults.
 func Resolve() Paths {
 	home := strings.TrimSpace(os.Getenv("AGY_MODS_HOME"))
 	if home == "" {
@@ -56,4 +58,17 @@ func Resolve() Paths {
 		StateDir:  geminiDir + "/mods/state",
 		RepoRoot:  repoRoot,
 	}
+}
+
+func (p Paths) ConfigFile() string      { return filepath.Join(p.ModsDir, "config.json") }
+func (p Paths) SwitchesFile() string    { return filepath.Join(p.ModsDir, "switches.json") }
+func (p Paths) RegistryFile() string    { return filepath.Join(p.ModsDir, "registry.json") }
+func (p Paths) ModelsCacheFile() string { return filepath.Join(p.StateDir, "models-cache.json") }
+func (p Paths) LedgerFile() string      { return filepath.Join(p.LogsDir, "savings.jsonl") }
+
+func (p Paths) LogFile(name string) string {
+	if filepath.IsAbs(name) {
+		return name
+	}
+	return filepath.Join(p.LogsDir, name)
 }

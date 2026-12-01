@@ -15,7 +15,6 @@ import (
 	"github.com/local/agy-token-saving-mods/core/pkg/catalog"
 	"github.com/local/agy-token-saving-mods/core/pkg/config"
 	"github.com/local/agy-token-saving-mods/core/pkg/logx"
-	"github.com/local/agy-token-saving-mods/core/pkg/paths"
 	"github.com/local/agy-token-saving-mods/core/pkg/spend"
 )
 
@@ -42,6 +41,34 @@ type CompleteResult struct {
 	Text  string       `json:"text"`
 	Usage *spend.Usage `json:"usage,omitempty"`
 	Error string       `json:"error,omitempty"`
+}
+
+// Client runs non-interactive helper model calls through the user's agy subscription.
+type Client struct {
+	cfg     *config.Service
+	catalog *catalog.Service
+	spend   *spend.Tracker
+	logger  logx.Logger
+	agyBin  string
+}
+
+func NewClient(cfg *config.Service, cat *catalog.Service, tracker *spend.Tracker, logger logx.Logger) *Client {
+	return &Client{
+		cfg:     cfg,
+		catalog: cat,
+		spend:   tracker,
+		logger:  logger,
+	}
+}
+
+func (c *Client) resolveAgyBin() string {
+	if c.agyBin != "" {
+		return c.agyBin
+	}
+	if envBin := strings.TrimSpace(os.Getenv("AGY_BIN")); envBin != "" {
+		return envBin
+	}
+	return "agy"
 }
 
 func parseJSONOutput(stdout string) map[string]any {
@@ -91,10 +118,10 @@ func DeleteTempConversation(lsAddress, csrfToken, conversationID string) bool {
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
-func runAgyPrint(agyBin string, args []string, timeout time.Duration) (int, string, string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func runAgyPrint(ctx context.Context, agyBin string, args []string, timeout time.Duration) (int, string, string, error) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, agyBin, args...)
+	cmd := exec.CommandContext(cctx, agyBin, args...)
 	cmd.Env = append(os.Environ(), "AGY_MODS_HELPER=1")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -111,8 +138,8 @@ func runAgyPrint(agyBin string, args []string, timeout time.Duration) (int, stri
 	return code, stdout.String(), stderr.String(), err
 }
 
-func Complete(p paths.Paths, in CompleteInput) CompleteResult {
-	cfg := config.Load(p)
+func (c *Client) Complete(ctx context.Context, in CompleteInput) CompleteResult {
+	cfg := c.cfg.Load()
 	if in.Role == "" {
 		in.Role = "judge"
 	}
@@ -132,32 +159,20 @@ func Complete(p paths.Paths, in CompleteInput) CompleteResult {
 	var list []string
 	if len(in.Candidates) > 0 {
 		list = append(list, in.Candidates...)
-		if in.Fallback != "" {
-			found := false
-			for _, c := range list {
-				if c == in.Fallback {
-					found = true
-					break
-				}
-			}
-			if !found {
-				list = append(list, in.Fallback)
+	} else {
+		cat := c.catalog.Get(catalog.Options{BackgroundRefresh: true})
+		list = c.catalog.ResolveRoleCandidates(in.Role, cfg, cat)
+	}
+	if in.Fallback != "" {
+		found := false
+		for _, cand := range list {
+			if cand == in.Fallback {
+				found = true
+				break
 			}
 		}
-	} else {
-		cat := catalog.Get(p, catalog.Options{BackgroundRefresh: true})
-		list = catalog.ResolveRoleCandidates(in.Role, cfg, cat)
-		if in.Fallback != "" {
-			found := false
-			for _, c := range list {
-				if c == in.Fallback {
-					found = true
-					break
-				}
-			}
-			if !found {
-				list = append(list, in.Fallback)
-			}
+		if !found {
+			list = append(list, in.Fallback)
 		}
 	}
 
@@ -168,10 +183,13 @@ func Complete(p paths.Paths, in CompleteInput) CompleteResult {
 		list = list[:6]
 	}
 
-	agyBin := strings.TrimSpace(os.Getenv("AGY_BIN"))
-	if agyBin == "" {
-		agyBin = "agy"
+	logFile := "mods-core.log"
+	if in.Mod != "" {
+		logFile = in.Mod + ".log"
 	}
+	c.logger.Debug(logFile, fmt.Sprintf("modelComplete(role=%s) candidates=%v", in.Role, list))
+
+	agyBin := c.resolveAgyBin()
 	secs := (in.TimeoutMs + 999) / 1000
 	if secs < 5 {
 		secs = 5
@@ -182,6 +200,7 @@ func Complete(p paths.Paths, in CompleteInput) CompleteResult {
 	var lastErr string
 
 	for _, model := range list {
+		start := time.Now()
 		buildArgs := func(withAgent bool) []string {
 			var a []string
 			if withAgent && in.AgentName != "" {
@@ -197,10 +216,10 @@ func Complete(p paths.Paths, in CompleteInput) CompleteResult {
 			return a
 		}
 
-		code, stdout, stderr, runErr := runAgyPrint(agyBin, buildArgs(useAgent), timeout)
+		code, stdout, stderr, runErr := runAgyPrint(ctx, agyBin, buildArgs(useAgent), timeout)
 		if code != 0 && useAgent && agentMissingRe.MatchString(stderr+stdout) {
 			useAgent = false
-			code, stdout, stderr, runErr = runAgyPrint(agyBin, buildArgs(false), timeout)
+			code, stdout, stderr, runErr = runAgyPrint(ctx, agyBin, buildArgs(false), timeout)
 		}
 
 		parsed := parseJSONOutput(stdout)
@@ -210,11 +229,13 @@ func Complete(p paths.Paths, in CompleteInput) CompleteResult {
 				b, _ := json.Marshal(rawU)
 				_ = json.Unmarshal(b, &usage)
 			}
-			spend.Record(p, in.Mod, model, usage)
+			c.spend.Record(in.Mod, model, usage)
 			if cid, _ := parsed["conversation_id"].(string); cid != "" {
 				go DeleteTempConversation(in.LSAddress, in.CSRFToken, cid)
 			}
 			respText, _ := parsed["response"].(string)
+			c.logger.Info(logFile, fmt.Sprintf("modelComplete(role=%s) ok model=%s latency=%dms in=%d out=%d",
+				in.Role, model, time.Since(start).Milliseconds(), usage.InputTokens, usage.OutputTokens))
 			return CompleteResult{
 				Ok:    true,
 				Model: model,
@@ -234,10 +255,10 @@ func Complete(p paths.Paths, in CompleteInput) CompleteResult {
 		}
 
 		if !retryableRe.MatchString(lastErr) {
-			logx.Log(p, in.Mod+".log", fmt.Sprintf("modelComplete(%s) non-retryable: %s", model, lastErr))
+			c.logger.Warn(logFile, fmt.Sprintf("modelComplete(%s) non-retryable: %s", model, lastErr))
 			break
 		}
-		logx.Log(p, in.Mod+".log", fmt.Sprintf("modelComplete(%s) retryable: %s", model, lastErr))
+		c.logger.Warn(logFile, fmt.Sprintf("modelComplete(%s) retryable: %s", model, lastErr))
 	}
 
 	if lastErr == "" {

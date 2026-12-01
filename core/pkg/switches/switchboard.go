@@ -4,18 +4,36 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/local/agy-token-saving-mods/core/pkg/paths"
 )
 
-func FilePath(p paths.Paths) string {
-	return filepath.Join(p.ModsDir, "switches.json")
+// Switchboard reads and atomically updates ~/.gemini/mods/switches.json.
+type Switchboard struct {
+	paths paths.Paths
+	mu    sync.Mutex
 }
 
-func Read(p paths.Paths) (map[string]any, error) {
-	raw, err := os.ReadFile(FilePath(p))
+func NewSwitchboard(p paths.Paths) *Switchboard {
+	return &Switchboard{paths: p}
+}
+
+func (s *Switchboard) FilePath() string {
+	return s.paths.SwitchesFile()
+}
+
+func (s *Switchboard) Read() (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readLocked()
+}
+
+func (s *Switchboard) readLocked() (map[string]any, error) {
+	raw, err := os.ReadFile(s.FilePath())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return map[string]any{}, nil
@@ -32,16 +50,18 @@ func Read(p paths.Paths) (map[string]any, error) {
 	return out, nil
 }
 
-func SafeRead(p paths.Paths) map[string]any {
-	sw, err := Read(p)
+func (s *Switchboard) SafeRead() map[string]any {
+	sw, err := s.Read()
 	if err != nil {
 		return map[string]any{}
 	}
 	return sw
 }
 
-func Write(p paths.Paths, patch map[string]any) error {
-	cur, err := Read(p)
+func (s *Switchboard) Write(patch map[string]any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, err := s.readLocked()
 	if err != nil {
 		return err
 	}
@@ -52,7 +72,7 @@ func Write(p paths.Paths, patch map[string]any) error {
 			cur[k] = v
 		}
 	}
-	fp := FilePath(p)
+	fp := s.FilePath()
 	if err := os.MkdirAll(filepath.Dir(fp), 0o755); err != nil {
 		return err
 	}
@@ -61,7 +81,7 @@ func Write(p paths.Paths, patch map[string]any) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp := fmt.Sprintf("%s.%d.tmp", fp, os.Getpid())
+	tmp := fmt.Sprintf("%s.%d.%d.tmp", fp, os.Getpid(), rand.Int64())
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
