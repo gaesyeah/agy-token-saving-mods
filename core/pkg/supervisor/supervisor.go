@@ -26,6 +26,17 @@ import (
 	"golang.org/x/term"
 )
 
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.w.Write(p)
+}
+
 // PTYSupervisor owns the live agy child PTY, virtual screen, input buffering, and footer overlays.
 type PTYSupervisor struct {
 	paths  paths.Paths
@@ -380,7 +391,8 @@ func Run(p paths.Paths, cfgSvc *config.Service, logger logx.Logger, newWorkerFn 
 		cols, rows = c, r
 	}
 
-	sup := NewPTYSupervisor(p, cfgSvc, logger, os.Stdout, cols, rows)
+	syncOut := &syncWriter{w: os.Stdout}
+	sup := NewPTYSupervisor(p, cfgSvc, logger, syncOut, cols, rows)
 
 	go func() {
 		buf := make([]byte, 4096)
@@ -454,6 +466,11 @@ func Run(p paths.Paths, cfgSvc *config.Service, logger logx.Logger, newWorkerFn 
 	}
 	sup.ptmx = ptmx
 	defer ptmx.Close()
+	sup.banner.SetOnClear(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Signal(syscall.SIGWINCH)
+		}
+	})
 
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		if oldState, err := term.MakeRaw(int(os.Stdin.Fd())); err == nil {
@@ -494,7 +511,10 @@ func Run(p paths.Paths, cfgSvc *config.Service, logger logx.Logger, newWorkerFn 
 			n, rerr := ptmx.Read(buf)
 			if n > 0 {
 				sup.screen.Feed(buf[:n])
-				_, _ = os.Stdout.Write(buf[:n])
+				_, _ = syncOut.Write(buf[:n])
+				if sup.banner.IsActive() {
+					sup.banner.RepaintAfter(60 * time.Millisecond)
+				}
 			}
 			if rerr != nil {
 				return

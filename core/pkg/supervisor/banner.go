@@ -62,10 +62,17 @@ type FooterBanner struct {
 	clearGen       uint64
 	redrawTimer    *time.Timer
 	autoClearTimer *time.Timer
+	onClear        func()
 }
 
 func NewFooterBanner(out io.Writer, sizeFn func() (int, int)) *FooterBanner {
 	return &FooterBanner{out: out, sizeFn: sizeFn, tone: ToneWarn}
+}
+
+func (b *FooterBanner) SetOnClear(fn func()) {
+	b.mu.Lock()
+	b.onClear = fn
+	b.mu.Unlock()
 }
 
 // TruncateDisplayWidth bounds text cleanly within maxCells terminal columns using Unicode cell widths.
@@ -121,13 +128,20 @@ func (b *FooterBanner) Notify(tone Tone, text string, duration time.Duration) {
 	if duration > 0 {
 		b.autoClearTimer = time.AfterFunc(duration, func() {
 			b.mu.Lock()
-			defer b.mu.Unlock()
 			if !b.active || b.clearGen != gen {
+				b.mu.Unlock()
 				return
 			}
 			b.clearLocked()
-			if b.out != nil {
-				_, _ = fmt.Fprintf(b.out, "\x1b7\x1b[%d;1H\x1b[2K\x1b8", b.rowsLocked())
+			out := b.out
+			rows := b.rowsLocked()
+			cb := b.onClear
+			b.mu.Unlock()
+			if out != nil {
+				_, _ = fmt.Fprintf(out, "\x1b7\x1b[%d;1H\x1b[2K\x1b8", rows)
+			}
+			if cb != nil {
+				cb()
 			}
 		})
 	}
@@ -166,10 +180,17 @@ func (b *FooterBanner) clearLocked() {
 
 func (b *FooterBanner) Clear() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	wasActive := b.active
 	b.clearLocked()
-	if b.out != nil {
-		_, _ = fmt.Fprintf(b.out, "\x1b7\x1b[%d;1H\x1b[2K\x1b8", b.rowsLocked())
+	out := b.out
+	rows := b.rowsLocked()
+	cb := b.onClear
+	b.mu.Unlock()
+	if out != nil {
+		_, _ = fmt.Fprintf(out, "\x1b7\x1b[%d;1H\x1b[2K\x1b8", rows)
+	}
+	if wasActive && cb != nil {
+		cb()
 	}
 }
 
@@ -179,8 +200,8 @@ func (b *FooterBanner) IsActive() bool {
 	return b.active
 }
 
-// OnResize redraws an active banner after terminal resize, preserving tone and width truncation.
-func (b *FooterBanner) OnResize(debounce time.Duration) {
+// RepaintAfter redraws an active banner after a short settle delay (or immediately when debounce <= 0).
+func (b *FooterBanner) RepaintAfter(debounce time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.active {
@@ -201,4 +222,9 @@ func (b *FooterBanner) OnResize(debounce time.Duration) {
 			b.drawLocked(b.tone, b.text)
 		}
 	})
+}
+
+// OnResize redraws an active banner after terminal resize, preserving tone and width truncation.
+func (b *FooterBanner) OnResize(debounce time.Duration) {
+	b.RepaintAfter(debounce)
 }

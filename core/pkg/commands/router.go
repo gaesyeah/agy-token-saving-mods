@@ -12,7 +12,19 @@ import (
 	"github.com/local/agy-token-saving-mods/core/pkg/switches"
 )
 
-var slashCmdLineRe = regexp.MustCompile(`^/([a-z0-9][a-z0-9_-]*(?::[a-z0-9][a-z0-9_-]*)?)(?:\s+(.*))?$`)
+var (
+	slashCmdLineRe     = regexp.MustCompile(`^/([a-z0-9][a-z0-9_-]*(?::[a-z0-9][a-z0-9_-]*)?)(?:\s+(.*))?$`)
+	userRequestBlockRe = regexp.MustCompile(`(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>`)
+	additionalMetaRe   = regexp.MustCompile(`(?s)<ADDITIONAL_METADATA>.*$`)
+)
+
+// ExtractUserRequest unwraps Antigravity's <USER_REQUEST>...</USER_REQUEST> and strips trailing metadata.
+func ExtractUserRequest(input string) string {
+	if m := userRequestBlockRe.FindStringSubmatch(input); len(m) > 1 {
+		return strings.TrimSpace(m[1])
+	}
+	return strings.TrimSpace(additionalMetaRe.ReplaceAllString(input, ""))
+}
 
 type CommandMatch struct {
 	Name    string
@@ -29,9 +41,9 @@ type CommandResult struct {
 
 type PluginDispatchFn func(ctx context.Context, cmd string, args []string, rawArgs string, event map[string]any) (CommandResult, error)
 
-// ParseSlashCommand parses single-line `/cmd args...` or `/plugin:cmd args...` prompts.
+// ParseSlashCommand parses single-line `/cmd args...` or `/plugin:cmd args...` prompts (including <USER_REQUEST>-wrapped payloads).
 func ParseSlashCommand(input string) (CommandMatch, bool) {
-	trimmed := strings.TrimSpace(input)
+	trimmed := ExtractUserRequest(input)
 	if !strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "\n") {
 		return CommandMatch{}, false
 	}

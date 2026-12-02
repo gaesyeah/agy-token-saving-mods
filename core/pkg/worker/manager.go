@@ -482,24 +482,27 @@ func (m *Manager) Dispatch(ctx context.Context, event map[string]any) (HookResul
 
 	// Intercept registered local slash commands before invoking any LLM or normal hook flow.
 	if evtName, _ := event["hookEventName"].(string); evtName == "PreInvocation" {
-		if lastInput, _ := event["lastUserInput"].(string); strings.HasPrefix(strings.TrimSpace(lastInput), "/") {
-			if cmdRes, handled := m.RunCommand(ctx, lastInput, event); handled {
-				return HookResult{
-					InjectSteps: []map[string]any{
-						{
-							"systemMessage": map[string]any{
-								"systemMessage": "",
-								"metadata":      map[string]any{"user_markdown": cmdRes.Markdown},
+		if lastInput, _ := event["lastUserInput"].(string); lastInput != "" {
+			if match, isCmd := commands.ParseSlashCommand(lastInput); isCmd {
+				if cmdRes, handled := m.RunCommand(ctx, lastInput, event); handled {
+					m.deps.Logger.Info("mods-core.log", fmt.Sprintf("local command executed: /%s %s", match.Name, match.RawArgs))
+					msg := strings.TrimSpace(cmdRes.Markdown)
+					if cmdRes.Title != "" && msg != "" {
+						msg = cmdRes.Title + "\n" + msg
+					} else if msg == "" {
+						msg = cmdRes.Title
+					}
+					return HookResult{
+						InjectSteps: []map[string]any{
+							{
+								"errorMessage": map[string]any{
+									"userMessage": msg,
+								},
 							},
 						},
-						{
-							"errorMessage": map[string]any{
-								"userMessage": cmdRes.Title,
-							},
-						},
-					},
-					TerminationBehavior: "terminate",
-				}, nil
+						TerminationBehavior: "terminate",
+					}, nil
+				}
 			}
 		}
 	}

@@ -312,7 +312,24 @@ func TestFooterBannerWidthTruncationAndResize(t *testing.T) {
 	}
 
 	out.Reset()
+	clearCount := 0
+	banner.SetOnClear(func() { clearCount++ })
+	banner.Notify(supervisor.ToneFreeze, "❄ Cache reescrito — chat congelado", 0)
+	if !banner.IsActive() || !strings.Contains(out.String(), "\x1b[48;5;24m\x1b[38;5;159m") {
+		t.Fatalf("expected persistent blue freeze toast, got %q", out.String())
+	}
+	// Simulate agy overwriting footer right after Notify, then RepaintAfter restores freeze toast.
+	out.Reset()
+	banner.RepaintAfter(0)
+	if !strings.Contains(out.String(), "\x1b[48;5;24m\x1b[38;5;159m") {
+		t.Fatalf("expected RepaintAfter to redraw blue freeze toast, got %q", out.String())
+	}
+
+	out.Reset()
 	banner.Clear()
+	if banner.IsActive() || clearCount != 1 || !strings.Contains(out.String(), "\x1b[30;1H\x1b[2K") {
+		t.Fatalf("expected clean clear + onClear once, active=%v clearCount=%d out=%q", banner.IsActive(), clearCount, out.String())
+	}
 	if banner.IsActive() || !strings.Contains(out.String(), "\x1b[30;1H\x1b[2K") {
 		t.Fatalf("expected clean clear, active=%v out=%q", banner.IsActive(), out.String())
 	}
@@ -540,13 +557,18 @@ export default new TestMod()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Local command terminates immediately without firing PreInvocation counter.
+	// Local command wrapped in <USER_REQUEST>...</USER_REQUEST> + <ADDITIONAL_METADATA> terminates locally without firing PreInvocation LLM hook.
+	wrappedCmd := "<USER_REQUEST>\n/test-mod:hello gaes\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n<SKILL>expanded skill</SKILL>\n</ADDITIONAL_METADATA>"
 	cmdRes, err := mgr.Dispatch(ctx, map[string]any{
 		"hookEventName": "PreInvocation",
-		"lastUserInput": "/test-mod:hello gaes",
+		"lastUserInput": wrappedCmd,
 	})
-	if err != nil || cmdRes.TerminationBehavior != "terminate" || len(cmdRes.InjectSteps) != 2 {
+	if err != nil || cmdRes.TerminationBehavior != "terminate" || len(cmdRes.InjectSteps) != 1 {
 		t.Fatalf("unexpected local command hook result: %+v err=%v", cmdRes, err)
+	}
+	errStep, _ := cmdRes.InjectSteps[0]["errorMessage"].(map[string]any)
+	if msg, _ := errStep["userMessage"].(string); !strings.Contains(msg, "hi gaes") {
+		t.Fatalf("expected command output in errorMessage.userMessage, got %q", msg)
 	}
 	if _, ok := app.Repo.ModStore("test-mod").Get("count"); ok {
 		t.Fatal("expected local command NOT to run PreInvocation LLM hook")

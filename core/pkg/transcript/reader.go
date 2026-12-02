@@ -8,8 +8,10 @@ import (
 )
 
 var (
-	userReqOpenRe  = regexp.MustCompile(`^\s*<USER_REQUEST>\s*`)
-	userReqCloseRe = regexp.MustCompile(`\s*</USER_REQUEST>\s*$`)
+	userReqBlockRe   = regexp.MustCompile(`(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>`)
+	userReqOpenRe    = regexp.MustCompile(`^\s*<USER_REQUEST>\s*`)
+	userReqCloseRe   = regexp.MustCompile(`\s*</USER_REQUEST>\s*$`)
+	additionalMetaRe = regexp.MustCompile(`(?s)<ADDITIONAL_METADATA>.*$`)
 )
 
 type UserStep struct {
@@ -81,8 +83,14 @@ func (r *Reader) ParseText(raw string) Snapshot {
 			idx = *entry.StepIndex
 		}
 		if entry.Type == "USER_INPUT" || entry.Source == "USER_EXPLICIT" {
-			clean := userReqOpenRe.ReplaceAllString(entry.Content, "")
-			clean = userReqCloseRe.ReplaceAllString(clean, "")
+			var clean string
+			if m := userReqBlockRe.FindStringSubmatch(entry.Content); len(m) > 1 {
+				clean = m[1]
+			} else {
+				clean = additionalMetaRe.ReplaceAllString(entry.Content, "")
+				clean = userReqOpenRe.ReplaceAllString(clean, "")
+				clean = userReqCloseRe.ReplaceAllString(clean, "")
+			}
 			snap.UserInputs = append(snap.UserInputs, UserStep{
 				StepIndex: idx,
 				Text:      strings.TrimSpace(clean),
