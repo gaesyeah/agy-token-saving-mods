@@ -670,3 +670,82 @@ test('Same short prompt sent again as a new turn (<30s later) after bypass is st
     await h.cleanup()
   }
 })
+
+test('OrchestratorEffortSwitcher navigates statefully and closes Switch Model deterministically', async () => {
+  const scale = new EffortScale()
+  const order = ['low', 'medium', 'high', 'xhigh']
+  let modalOpen = false
+  let focusIdx = 0 // 0=plannerModel, 1=plannerEffort, 2=executorModel, 3=executorEffort
+  let plannerEff = 'high'
+  let executorEff = 'high'
+
+  const renderLines = (): string[] => {
+    if (!modalOpen) return ['auto · Orchestrator · Gemini 4 Neon · ' + plannerEff]
+    const pPrefix = focusIdx <= 1 ? '▸' : ' '
+    const ePrefix = focusIdx >= 2 ? '▸' : ' '
+    const pModel = focusIdx === 0 ? '[Gemini 4 Neon]' : ' Gemini 4 Neon '
+    const pEff = focusIdx === 1 ? `[${plannerEff}]` : ` ${plannerEff}`
+    const eModel = focusIdx === 2 ? '[Gemini 4 Hydrogen]' : ' Gemini 4 Hydrogen '
+    const eEff = focusIdx === 3 ? `[${executorEff}]` : ` ${executorEff}`
+    return [
+      'Switch Model',
+      '> Orchestrator          (current)',
+      `${pPrefix} Planner   ${pModel}   Effort  ${pEff}`,
+      `${ePrefix} Executor  ${eModel}   Effort  ${eEff}`,
+    ]
+  }
+
+  const lease: PTYLeaseAPI = {
+    leaseId: 'l-stateful',
+    readScreen: async () => ({
+      lines: renderLines(),
+      cols: 100,
+      rows: 24,
+      status: { rawLines: renderLines(), modelLabel: 'Orchestrator', isOrchestrator: true, variantBadge: plannerEff },
+    }),
+    setInputBuffering: async () => undefined,
+    promptBar: async () => ({ ok: false, key: '' }),
+    sendKeys: async data => {
+      if (data === '\r') {
+        modalOpen = !modalOpen
+      } else if (data === '\t') {
+        focusIdx = (focusIdx + 1) % 4
+      } else if (data === '\x1b[D') {
+        if (focusIdx === 1) {
+          const i = order.indexOf(plannerEff)
+          if (i > 0) plannerEff = order[i - 1]
+        } else if (focusIdx === 3) {
+          const i = order.indexOf(executorEff)
+          if (i > 0) executorEff = order[i - 1]
+        }
+      } else if (data === '\x1b[C') {
+        if (focusIdx === 1) {
+          const i = order.indexOf(plannerEff)
+          if (i < order.length - 1) plannerEff = order[i + 1]
+        } else if (focusIdx === 3) {
+          const i = order.indexOf(executorEff)
+          if (i < order.length - 1) executorEff = order[i + 1]
+        }
+      }
+    },
+    waitReady: async () => true,
+    waitForScreen: async () => ({
+      matched: modalOpen,
+      snapshot: { rawLines: renderLines(), lines: renderLines(), cols: 100, rows: 24, status: { rawLines: [], modelLabel: 'Orchestrator', isOrchestrator: true } },
+    }),
+    release: async () => undefined,
+  }
+
+  const switcher = new OrchestratorEffortSwitcher(scale, undefined, {
+    enterDelayMs: 0,
+    pollIntervalMs: 1,
+    modalTimeoutMs: 100,
+    stepWaitMs: 5,
+    closeTimeoutMs: 50,
+  })
+  const ok = await switcher.apply(lease, { planner: 'low', executor: 'low' })
+  assert.equal(ok, true)
+  assert.equal(plannerEff, 'low')
+  assert.equal(executorEff, 'low')
+  assert.equal(modalOpen, false)
+})
