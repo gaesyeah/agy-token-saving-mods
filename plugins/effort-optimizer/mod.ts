@@ -67,6 +67,9 @@ export class EffortOptimizerMod extends BaseMod {
       watchNext: false,
       lastClassifiedUserStep: -1,
       lastTurnHash: '',
+      lastTerminatedHash: '',
+      lastTerminatedAt: 0,
+      lastTerminatedStep: -1,
     })
     await ctx.modLogger(MOD_NAME).debug(`session started conv=${convId}`)
     void ctx.modelsCatalog({ backgroundRefresh: true }).catch(() => undefined)
@@ -110,18 +113,35 @@ export class EffortOptimizerMod extends BaseMod {
         lastClassifiedUserStep: currentUserStep,
         lastTurnHash: promptHash,
         watchNext: bp.didSwitch,
+        lastTerminatedHash: '',
+        lastTerminatedAt: 0,
+        lastTerminatedStep: -1,
       })
       return {}
     }
 
     if (text.startsWith(RESUME_PREFIX)) {
       await logger.debug(`skip PreInvocation: anchored resume prefix detected conv=${convId}`)
-      await chat.patch({ lastClassifiedUserStep: currentUserStep, lastTurnHash: promptHash })
+      await chat.patch({
+        lastClassifiedUserStep: currentUserStep,
+        lastTurnHash: promptHash,
+        lastTerminatedHash: '',
+        lastTerminatedAt: 0,
+        lastTerminatedStep: -1,
+      })
       return {}
     }
 
-    if (cState.lastTerminatedHash === promptHash && Date.now() - Number(cState.lastTerminatedAt || 0) < 30_000) {
-      await logger.warn(`skip PreInvocation: 30s circuit-breaker triggered for repeated prompt hash=${promptHash}`)
+    const sameTerminatedStep =
+      currentUserStep < 0 ||
+      typeof cState.lastTerminatedStep !== 'number' ||
+      cState.lastTerminatedStep === currentUserStep
+    if (
+      sameTerminatedStep &&
+      cState.lastTerminatedHash === promptHash &&
+      Date.now() - Number(cState.lastTerminatedAt || 0) < 30_000
+    ) {
+      await logger.warn(`skip PreInvocation: 30s circuit-breaker triggered for repeated prompt hash=${promptHash} step=${currentUserStep}`)
       return {}
     }
 
@@ -179,7 +199,11 @@ export class EffortOptimizerMod extends BaseMod {
       const resumePrompt = buildResumePrompt(text)
       const lease = (await ctx.pty.isAvailable()) ? await ctx.pty.tryAcquire(MOD_NAME) : null
       if (lease) {
-        await chat.patch({ lastTerminatedHash: promptHash, lastTerminatedAt: Date.now() })
+        await chat.patch({
+          lastTerminatedHash: promptHash,
+          lastTerminatedAt: Date.now(),
+          lastTerminatedStep: currentUserStep,
+        })
         this.lastBackgroundTask = this.runSwitchFlow(ctx, lease, scale, logger, {
           convId,
           mode: 'orchestrator',
@@ -234,7 +258,11 @@ export class EffortOptimizerMod extends BaseMod {
     const resumePrompt = buildResumePrompt(text)
     const lease = (await ctx.pty.isAvailable()) ? await ctx.pty.tryAcquire(MOD_NAME) : null
     if (lease) {
-      await chat.patch({ lastTerminatedHash: promptHash, lastTerminatedAt: Date.now() })
+      await chat.patch({
+        lastTerminatedHash: promptHash,
+        lastTerminatedAt: Date.now(),
+        lastTerminatedStep: currentUserStep,
+      })
       this.lastBackgroundTask = this.runSwitchFlow(ctx, lease, scale, logger, {
         convId,
         mode: 'standalone',

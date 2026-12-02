@@ -612,3 +612,61 @@ test('30s circuit-breaker blocks terminating the same prompt twice in a row', as
     await h.cleanup()
   }
 })
+
+test('Same short prompt sent again as a new turn (<30s later) after bypass is still classified', async () => {
+  const h = await setupHarness({
+    mode: 'auto',
+    picks: [
+      { level: 'low', why: 'first greeting' },
+      { level: 'low', why: 'second greeting after manual switch' },
+    ],
+    ptyAvailable: true,
+    screenSnap: {
+      lines: ['auto · Gemini 4 Neon · high'],
+      cols: 80,
+      rows: 24,
+      status: { rawLines: ['auto · Gemini 4 Neon · high'], modelLabel: 'Gemini 4 Neon', isOrchestrator: false, variantBadge: 'high' },
+    },
+    transcriptRows: [{ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'oi' }],
+  })
+  try {
+    const first = await h.hooks.get('PreInvocation')!(h.ctx, {
+      hookEventName: 'PreInvocation',
+      conversationId: 'cb2',
+      lastUserInput: 'oi',
+      modelName: 'gemini-4-neon-high',
+      transcriptPath: h.transcriptPath,
+    })
+    assert.equal(first?.terminationBehavior, 'terminate')
+    await h.mod.lastBackgroundTask
+
+    // Resume passes through bypass (clears circuit-breaker).
+    const resumeMsg = buildResumePrompt('oi')
+    const reentry = await h.hooks.get('PreInvocation')!(h.ctx, {
+      hookEventName: 'PreInvocation',
+      conversationId: 'cb2',
+      lastUserInput: resumeMsg,
+      modelName: 'gemini-4-neon-low',
+      transcriptPath: h.transcriptPath,
+    })
+    assert.deepEqual(reentry, {})
+
+    // User manually switches back to high and sends another "oi" within 30s as a new step.
+    await fs.appendFile(
+      h.transcriptPath,
+      JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'oi' }) + '\n',
+    )
+    const secondTurn = await h.hooks.get('PreInvocation')!(h.ctx, {
+      hookEventName: 'PreInvocation',
+      conversationId: 'cb2',
+      lastUserInput: 'oi',
+      modelName: 'gemini-4-neon-high',
+      transcriptPath: h.transcriptPath,
+    })
+    assert.equal(secondTurn?.terminationBehavior, 'terminate')
+    assert.equal(h.askedPrompts.length, 2)
+    await h.mod.lastBackgroundTask
+  } finally {
+    await h.cleanup()
+  }
+})
