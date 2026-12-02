@@ -276,7 +276,7 @@ func TestFooterBannerWidthTruncationAndResize(t *testing.T) {
 	cols, rows := 40, 24
 	banner := supervisor.NewFooterBanner(&out, func() (int, int) { return cols, rows })
 
-	banner.Draw("⚡ Effort: Planner high / Executor low (atual: Low/?) · very long explanation [Enter] Trocar [a] Auto [Esc] Manter")
+	banner.Draw("⚡ Effort: Planner high / Executor low (current: Low/?) · very long explanation [Enter] Switch [a] Auto [Esc] Keep")
 	rendered := out.String()
 	if !strings.Contains(rendered, "\x1b[?7l") || !strings.Contains(rendered, "\x1b[?7h") {
 		t.Fatalf("expected autowrap disable/restore escapes, got %q", rendered)
@@ -293,13 +293,13 @@ func TestFooterBannerWidthTruncationAndResize(t *testing.T) {
 	}
 
 	out.Reset()
-	banner.DrawTone(supervisor.ToneFreeze, "❄ Cache congelado")
+	banner.DrawTone(supervisor.ToneFreeze, "❄ Cache frozen")
 	if !strings.Contains(out.String(), "\x1b[48;5;24m\x1b[38;5;159m") {
 		t.Fatalf("expected ice-blue freeze ANSI theme, got %q", out.String())
 	}
 
 	out.Reset()
-	banner.Notify(supervisor.ToneInfo, "ℹ Aviso azul", 15*time.Millisecond)
+	banner.Notify(supervisor.ToneInfo, "ℹ Blue notice", 15*time.Millisecond)
 	if !banner.IsActive() || !strings.Contains(out.String(), "\x1b[48;5;25m") {
 		t.Fatalf("expected active info banner, got %q", out.String())
 	}
@@ -314,7 +314,7 @@ func TestFooterBannerWidthTruncationAndResize(t *testing.T) {
 	out.Reset()
 	clearCount := 0
 	banner.SetOnClear(func() { clearCount++ })
-	banner.Notify(supervisor.ToneFreeze, "❄ Cache reescrito — chat congelado", 0)
+	banner.Notify(supervisor.ToneFreeze, "❄ Cache rewritten — chat frozen", 0)
 	if !banner.IsActive() || !strings.Contains(out.String(), "\x1b[48;5;24m\x1b[38;5;159m") {
 		t.Fatalf("expected persistent blue freeze toast, got %q", out.String())
 	}
@@ -406,7 +406,7 @@ func TestSupervisorLeaseAndInputBuffering(t *testing.T) {
 	defer cancel()
 	done := make(chan string, 1)
 	go func() {
-		key, ok := sup.PromptBar(ctx, lease1, "Escolha [Enter/a/Esc]", []string{"enter", "a", "esc"})
+		key, ok := sup.PromptBar(ctx, lease1, "Choose [Enter/a/Esc]", []string{"enter", "a", "esc"})
 		if ok {
 			done <- key
 		}

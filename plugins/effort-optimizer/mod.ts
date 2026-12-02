@@ -92,7 +92,7 @@ export class EffortOptimizerMod extends BaseMod {
         await chat.set('freezeNoticePending', false)
         return {
           injectSteps: [
-            ctx.userMarkdown('🧊 ❄ **Effort Optimizer**: chat congelado pelo Cache Alarm — rode `/effort-optimizer unfreeze` para reativar.'),
+            ctx.userMarkdown('🧊 ❄ **Effort Optimizer**: chat frozen by Cache Alarm — run `/effort-optimizer unfreeze` to re-enable.'),
           ],
         }
       }
@@ -203,7 +203,7 @@ export class EffortOptimizerMod extends BaseMod {
       return {
         injectSteps: [
           ctx.userMarkdown(
-            `⚡ **Effort Optimizer**: Planner **${scale.label(planner)}** / Executor **${scale.label(executor)}** (atual: ${curLabel})${pick.why ? ` · ${pick.why}` : ''} — ajuste em \`/model\``,
+            `⚡ **Effort Optimizer**: Planner **${scale.label(planner)}** / Executor **${scale.label(executor)}** (current: ${curLabel})${pick.why ? ` · ${pick.why}` : ''} — adjust in \`/model\``,
           ),
         ],
       }
@@ -255,7 +255,7 @@ export class EffortOptimizerMod extends BaseMod {
     return {
       injectSteps: [
         ctx.userMarkdown(
-          `⚡ **Effort Optimizer**: parece tarefa **${scale.label(level)}** (atual: ${curLabel})${pick.why ? ` · ${pick.why}` : ''} — rode \`/effort ${level}\``,
+          `⚡ **Effort Optimizer**: looks like a **${scale.label(level)}** task (current: ${curLabel})${pick.why ? ` · ${pick.why}` : ''} — run \`/effort ${level}\``,
         ),
       ],
     }
@@ -278,7 +278,7 @@ export class EffortOptimizerMod extends BaseMod {
             ? `Planner ${scale.label(params.planner || '')} / Executor ${scale.label(params.executor || '')}`
             : scale.label(params.standaloneLevel || '')
         const whyPart = params.why ? ` · ${params.why}` : ''
-        const banner = `⚡ Effort: ${targetLabel} (atual: ${params.currentLabel})${whyPart}  [Enter] Trocar  [a] Auto  [Esc] Manter`
+        const banner = `⚡ Effort: ${targetLabel} (current: ${params.currentLabel})${whyPart}  [Enter] Switch  [a] Auto  [Esc] Keep`
         const bar = await lease.promptBar(banner, ['enter', 'y', 'a', 'n', 'q', 'esc', 'ctrl-c'])
         if (!bar.ok || bar.key === 'esc' || bar.key === 'n' || bar.key === 'q' || bar.key === 'ctrl-c') {
           choice = 'keep'
@@ -380,7 +380,7 @@ export class EffortOptimizerMod extends BaseMod {
     if (await ctx.pty.isAvailable()) {
       await ctx.pty.notify({
         tone: 'freeze',
-        text: `❄ 🧊 Effort Optimizer · Cache reescrito (${check.wrote.toLocaleString('en-US')} tokens) — chat congelado (/effort-optimizer unfreeze)`,
+        text: `❄ 🧊 Effort Optimizer · Cache rewritten (${check.wrote.toLocaleString('en-US')} tokens) — chat frozen (/effort-optimizer unfreeze)`,
         durationMs: 8000,
       })
     }
@@ -388,7 +388,7 @@ export class EffortOptimizerMod extends BaseMod {
     return {
       injectSteps: [
         ctx.userMarkdown(
-          `🧊 ❄ **Effort Optimizer**: trocar o nível reescreveu o cache (${check.wrote.toLocaleString('en-US')} tokens); chat congelado (\`/effort-optimizer unfreeze\`).`,
+          `🧊 ❄ **Effort Optimizer**: switching effort rewrote the prompt cache (${check.wrote.toLocaleString('en-US')} tokens); chat frozen (\`/effort-optimizer unfreeze\`).`,
         ),
       ],
     }

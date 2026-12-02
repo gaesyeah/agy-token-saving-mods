@@ -21,7 +21,7 @@ Requirements:
 - **Go >= 1.24** (or installed in `~/.local/go/bin/go`)
 
 ```bash
-git clone <your-repo-url> agy-token-saving-mods
+git clone https://github.com/gaesyeah/agy-token-saving-mods.git
 cd agy-token-saving-mods
 ./install.sh
 ```
@@ -44,7 +44,7 @@ agy-mods
 agy-mods --continue
 ```
 
-- **Opening with `agy-mods` (recommended)**: wraps `agy` in the Go PTY supervisor. You get live effort switching (`/effort` and Orchestrator `/model`), the single-line bottom confirmation bar in `suggest` mode (`[Enter] Trocar · [a] Auto · [Esc] Manter`), non-blocking Core-themed footer toasts (such as the blue `🧊 ❄` Cache Alarm freeze notice), keyboard buffering during automated switches, and instant local slash commands (`0` LLM tokens, `0` sandbox prompts).
+- **Opening with `agy-mods` (recommended)**: wraps `agy` in the Go PTY supervisor. You get live effort switching (`/effort` and Orchestrator `/model`), the single-line bottom confirmation bar in `suggest` mode (`[Enter] Switch · [a] Auto · [Esc] Keep`), non-blocking Core-themed footer toasts (such as the blue `🧊 ❄` Cache Alarm freeze notice), keyboard buffering during automated switches, and instant local slash commands (`0` LLM tokens, `0` sandbox prompts).
 - **Opening plain `agy`**: hooks still run in **advisory mode** and print the recommended level as markdown so you can adjust `/effort` or `/model` yourself.
 
 ### Slash commands (inside chat)

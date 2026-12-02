@@ -423,10 +423,10 @@ for (const bust of [true, false]) {
       if (bust) {
         assert.equal(h.notifications.length, 1)
         assert.equal(h.notifications[0].tone, 'freeze')
-        assert.match(h.notifications[0].text, /Cache reescrito/)
+        assert.match(h.notifications[0].text, /Cache rewritten/)
         assert.equal(post?.injectSteps?.length, 1)
         const md = (post?.injectSteps?.[0]?.systemMessage as { metadata: { user_markdown: string } }).metadata.user_markdown
-        assert.match(md, /reescreveu o cache/)
+        assert.match(md, /rewrote the prompt cache/)
       } else {
         assert.equal(h.notifications.length, 0)
         assert.deepEqual(post, {})
@@ -446,7 +446,7 @@ for (const bust of [true, false]) {
       assert.equal(h.askedPrompts.length, bust ? 1 : 2)
       if (bust) {
         const freezeMd = (nextPre?.injectSteps?.[0]?.systemMessage as { metadata: { user_markdown: string } }).metadata.user_markdown
-        assert.match(freezeMd, /chat congelado/)
+        assert.match(freezeMd, /chat frozen/)
       }
     } finally {
       await h.cleanup()
